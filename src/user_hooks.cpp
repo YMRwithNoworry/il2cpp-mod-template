@@ -87,12 +87,27 @@ namespace
         int64_t serializedValue;
     };
 
+    struct DamageAttackInfo
+    {
+        int32_t damageType;
+        int32_t padding;
+        FixedPoint originAtk;
+        FixedPoint atk;
+        FixedPoint atkScale;
+        FixedPoint atkAddition;
+    };
+
     typedef FixedPoint (*GetAttackTimeFn)(Il2CppObject *self, const MethodInfo *method);
+    typedef FixedPoint (*CalculateDamageNoEventFn)(
+        Il2CppObject *target, Il2CppObject *source, DamageAttackInfo atkInfo, const MethodInfo *method);
 
     Il2CppClass *g_characterClass = nullptr;
     void *volatile g_originalGetAttackTime = nullptr;
     volatile LONG g_attackSpeedPercent = 100;
     volatile LONG g_attackTimeHookInstalled = 0;
+    void *volatile g_originalCalculateDamageNoEvent = nullptr;
+    volatile LONG g_damageMultiplier = 1;
+    volatile LONG g_damageHookInstalled = 0;
 }
 
 static bool IsCharacterEntity(Il2CppObject *self)
@@ -137,6 +152,28 @@ static FixedPoint HookGetAttackTime(Il2CppObject *self, const MethodInfo *method
             (interval.serializedValue % percent) * 100 / percent;
     }
     return interval;
+}
+
+static FixedPoint HookCalculateDamageNoEvent(
+    Il2CppObject *target, Il2CppObject *source, DamageAttackInfo atkInfo, const MethodInfo *method)
+{
+    CalculateDamageNoEventFn original = (CalculateDamageNoEventFn)InterlockedCompareExchangePointer(
+        &g_originalCalculateDamageNoEvent, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (CalculateDamageNoEventFn)InterlockedCompareExchangePointer(
+            &g_originalCalculateDamageNoEvent, nullptr, nullptr);
+    }
+
+    FixedPoint damage = original(target, source, atkInfo, method);
+    if (!IsCharacterEntity(source))
+        return damage;
+
+    LONG multiplier = InterlockedCompareExchange(&g_damageMultiplier, 0, 0);
+    if (multiplier > 1)
+        damage.serializedValue *= multiplier;
+    return damage;
 }
 
 // 渲染线程侧：提交一个请求（只写槽，不执行）
@@ -208,6 +245,20 @@ void Mod_OnReady()
         else
         {
             Log("[attack-speed] Entity.get_attackTime 挂钩失败");
+        }
+
+        void *damageOriginal = ih::HookMethod(
+            "Torappu.Battle.BattleFormula", "CalculateDamageNoEvent", 3,
+            (void *)HookCalculateDamageNoEvent);
+        if (damageOriginal)
+        {
+            InterlockedExchangePointer(&g_originalCalculateDamageNoEvent, damageOriginal);
+            InterlockedExchange(&g_damageHookInstalled, 1);
+            Log("[damage] 已挂钩 BattleFormula.CalculateDamageNoEvent，仅增强 Character 子类造成的伤害");
+        }
+        else
+        {
+            Log("[damage] BattleFormula.CalculateDamageNoEvent 挂钩失败");
         }
     }
 
@@ -290,6 +341,24 @@ void Mod_DrawPanelTabs()
             ImGui::Text("当前倍率：x%.2f", multiplier);
         else
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "攻速钩子未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("伤害倍率"))
+    {
+        LONG installed = InterlockedCompareExchange(&g_damageHookInstalled, 0, 0);
+        int multiplier = (int)InterlockedCompareExchange(&g_damageMultiplier, 0, 0);
+
+        ImGui::TextDisabled("仅增强干员造成的伤害，不影响敌方单位");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::SliderInt("倍率", &multiplier, 1, 10, "x%d"))
+            InterlockedExchange(&g_damageMultiplier, (LONG)multiplier);
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前倍率：x%ld", (long)multiplier);
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "伤害钩子未就绪，查看日志");
         ImGui::EndTabItem();
     }
 
