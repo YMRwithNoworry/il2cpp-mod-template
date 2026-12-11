@@ -49,6 +49,8 @@
 
 #include "il2cpp/il2cpp_runtime.h"
 #include "hook/il2cpp_hook.h"
+#include "core/gcobj.h"
+#include "core/taskbus.h"
 #include "mod_config.h"
 #include "probe.h"
 
@@ -164,6 +166,129 @@ namespace
     volatile LONG g_attackSelectorSearchHookInstalled = 0;
     volatile LONG g_attackSelectorTilesHookInstalled = 0;
     volatile LONG g_attackSelectorGetRangeHookInstalled = 0;
+    Il2CppClass *g_enemyClass = nullptr;
+    Il2CppClass *g_entityClass = nullptr;
+    Il2CppClass *g_modifierClass = nullptr;
+    MethodInfo *g_enemyIsAliveMethod = nullptr;
+    MethodInfo *g_enemyIsLocatedMethod = nullptr;
+    MethodInfo *g_enemyGetMaxHpMethod = nullptr;
+    MethodInfo *g_modifierFactoryMethod = nullptr;
+    MethodInfo *g_entityApplyModifierMethod = nullptr;
+    volatile LONG g_fullMapDamageReady = 0;
+    volatile LONG g_fullMapDamageEnabled = 0;
+    volatile LONG g_fullMapDamageTaskPending = 0;
+}
+
+namespace
+{
+    struct GameModifier
+    {
+        unsigned char data[0x88];
+    };
+
+    static_assert(sizeof(GameModifier) == 0x88, "Modifier layout changed");
+
+    const int kMaxFullMapDamageEnemies = 2048;
+
+    static void ApplyFullMapDamage(void *ud)
+    {
+        (void)ud;
+        InterlockedExchange(&g_fullMapDamageTaskPending, 0);
+        if (!InterlockedCompareExchange(&g_fullMapDamageEnabled, 0, 0))
+            return;
+
+        Il2CppObject *objects[kMaxFullMapDamageEnemies] = {};
+        unsigned int handles[kMaxFullMapDamageEnemies] = {};
+        const int count = ArkGcEnumObjects(
+            g_enemyClass, objects, kMaxFullMapDamageEnemies, 1);
+        if (count <= 0)
+            return;
+
+        int pinnedCount = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            handles[i] = ArkGcPin(objects[i]);
+            if (handles[i])
+                ++pinnedCount;
+        }
+
+        Il2CppApi &api = ir::Api();
+        int damagedCount = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            Il2CppObject *enemy = ArkGcTarget(handles[i]);
+            if (!enemy)
+                continue;
+
+            Il2CppException *exception = nullptr;
+            Il2CppObject *aliveResult = api.il2cpp_runtime_invoke(
+                g_enemyIsAliveMethod, enemy, nullptr, &exception);
+            void *aliveData = aliveResult
+                ? api.il2cpp_object_unbox(aliveResult) : nullptr;
+            if (exception || !aliveData || !*(bool *)aliveData)
+                continue;
+
+            exception = nullptr;
+            Il2CppObject *locatedResult = api.il2cpp_runtime_invoke(
+                g_enemyIsLocatedMethod, enemy, nullptr, &exception);
+            void *locatedData = locatedResult
+                ? api.il2cpp_object_unbox(locatedResult) : nullptr;
+            if (exception || !locatedData || !*(bool *)locatedData)
+                continue;
+
+            exception = nullptr;
+            Il2CppObject *maxHpResult = api.il2cpp_runtime_invoke(
+                g_enemyGetMaxHpMethod, enemy, nullptr, &exception);
+            if (exception || !maxHpResult)
+                continue;
+
+            FixedPoint maxHp = {};
+            memcpy(&maxHp, api.il2cpp_object_unbox(maxHpResult), sizeof(maxHp));
+            if (maxHp.serializedValue <= 0)
+                continue;
+
+            int damageType = 3;       // DamageType.PURE
+            int applyWay = 3;         // SourceApplyWay.ALL
+            int attackType = 4;       // Modifier.SourceAttackType.BUFF
+            Il2CppObject *source = nullptr;
+            Il2CppObject *target = enemy;
+            FixedPoint originAtk = maxHp;
+            void *factoryArgs[] = {
+                &maxHp, &damageType, &applyWay, &source, &target,
+                &attackType, &originAtk
+            };
+            exception = nullptr;
+            Il2CppObject *boxedModifier = api.il2cpp_runtime_invoke(
+                g_modifierFactoryMethod, nullptr, factoryArgs, &exception);
+            if (exception || !boxedModifier)
+                continue;
+
+            GameModifier modifier = {};
+            memcpy(modifier.data, api.il2cpp_object_unbox(boxedModifier),
+                   sizeof(modifier));
+
+            // Flags bypass damage recalculation, unhurtable checks, and death prevention.
+            const int sharedFlags = 8 | 16 | 32768;
+            memcpy(modifier.data + 0x2C, &sharedFlags, sizeof(sharedFlags));
+
+            bool force = true;
+            void *applyArgs[] = { &modifier, &force };
+            exception = nullptr;
+            api.il2cpp_runtime_invoke(
+                g_entityApplyModifierMethod, enemy, applyArgs, &exception);
+            if (!exception)
+                ++damagedCount;
+        }
+
+        for (int i = 0; i < count; ++i)
+            ArkGcUnpin(handles[i]);
+
+        static LONG loggedFirstPulse = 0;
+        if (damagedCount > 0 &&
+            InterlockedCompareExchange(&loggedFirstPulse, 1, 0) == 0)
+            Log("[full-map-damage] 首次脉冲已命中 %d 个敌人（枚举到 %d 个）",
+                damagedCount, pinnedCount);
+    }
 }
 
 static FixedPoint ScaleFixedPoint(FixedPoint value, LONG multiplier)
@@ -722,6 +847,9 @@ void Mod_OnReady()
     Log("[user] 主程序集镜像 %s = %p", MOD_MAIN_IMAGE, (void *)img);
 
     g_characterClass = ir::ClassFromNS(img, "Torappu.Battle", "Character");
+    g_enemyClass = ir::ClassFromNS(img, "Torappu.Battle", "Enemy");
+    g_entityClass = ir::ClassFromNS(img, "Torappu.Battle", "Entity");
+    g_modifierClass = ir::ClassFromNS(img, "Torappu.Battle", "Modifier");
     g_basicAttackClass = ir::ClassFromNS(
         img, "Torappu.Battle.Abilities", "AbstractBasicAttack");
     g_rangeSelectorClass = ir::ClassFromNS(
@@ -733,6 +861,32 @@ void Mod_OnReady()
     if (g_rangeSelectorClass && ir::Api().il2cpp_class_get_field_from_name)
         g_selectorRangeField = ir::Api().il2cpp_class_get_field_from_name(
             g_rangeSelectorClass, "m_range");
+
+    if (g_enemyClass && g_entityClass && g_modifierClass &&
+        ir::Api().il2cpp_class_get_method_from_name)
+    {
+        g_enemyIsAliveMethod = ir::Api().il2cpp_class_get_method_from_name(
+            g_entityClass, "get_isAlive", 0);
+        g_enemyIsLocatedMethod = ir::Api().il2cpp_class_get_method_from_name(
+            g_entityClass, "get_isLocated", 0);
+        g_enemyGetMaxHpMethod = ir::Api().il2cpp_class_get_method_from_name(
+            g_entityClass, "get_maxHp", 0);
+        g_modifierFactoryMethod = ir::Api().il2cpp_class_get_method_from_name(
+            g_modifierClass, "NewDamageModifierAfterCalculate", 7);
+        g_entityApplyModifierMethod = ir::Api().il2cpp_class_get_method_from_name(
+            g_entityClass, "ApplyModifier", 2);
+    }
+
+    const bool fullMapDamageReady =
+        g_enemyClass && g_enemyIsAliveMethod && g_enemyIsLocatedMethod &&
+        g_enemyGetMaxHpMethod && g_modifierFactoryMethod &&
+        g_entityApplyModifierMethod && ArkGcAvailable() &&
+        ir::Api().il2cpp_runtime_invoke && ir::Api().il2cpp_object_unbox;
+    InterlockedExchange(&g_fullMapDamageReady, fullMapDamageReady ? 1 : 0);
+    if (fullMapDamageReady)
+        Log("[full-map-damage] 全图伤害接口就绪");
+    else
+        Log("[full-map-damage] 初始化失败，敌人枚举或伤害接口不可用");
 
     if (!g_characterClass)
     {
@@ -926,6 +1080,11 @@ void Mod_OnReady()
 // Worker 线程，每秒一次（已 attach 域）
 void Mod_OnTick()
 {
+    if (InterlockedCompareExchange(&g_fullMapDamageEnabled, 0, 0) &&
+        InterlockedCompareExchange(&g_fullMapDamageTaskPending, 1, 0) == 0 &&
+        !ArkTaskPostMain(ApplyFullMapDamage, nullptr, "full-map-damage"))
+        InterlockedExchange(&g_fullMapDamageTaskPending, 0);
+
     // ---- 示例：每秒读一次单例里的字段，只在值变化时打日志（★ 必须限流）----
     //
     //   static int s_lastHp = -1;
@@ -963,6 +1122,20 @@ void Mod_OnGameThread()
 // 渲染线程，在面板 TabBar 里追加你自己的 tab
 void Mod_DrawPanelTabs()
 {
+    if (ImGui::BeginTabItem("全图伤害"))
+    {
+        bool enabled =
+            InterlockedCompareExchange(&g_fullMapDamageEnabled, 0, 0) != 0;
+        ImGui::TextDisabled("每秒对场上存活敌人造成相当于其最大生命值的真实伤害");
+        LONG ready = InterlockedCompareExchange(&g_fullMapDamageReady, 0, 0);
+        ImGui::BeginDisabled(ready == 0);
+        if (ImGui::Checkbox("启用全图伤害", &enabled))
+            InterlockedExchange(&g_fullMapDamageEnabled, enabled ? 1 : 0);
+        ImGui::EndDisabled();
+        ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        ImGui::EndTabItem();
+    }
+
     if (ImGui::BeginTabItem("攻速倍率"))
     {
         LONG installed = InterlockedCompareExchange(&g_attackTimeHookInstalled, 0, 0);
