@@ -174,9 +174,14 @@ namespace
     MethodInfo *g_enemyGetMaxHpMethod = nullptr;
     MethodInfo *g_modifierFactoryMethod = nullptr;
     MethodInfo *g_entityApplyModifierMethod = nullptr;
+    MethodInfo *g_entitySetHpInternalMethod = nullptr;
+    MethodInfo *g_entitySetHpDirectlyMethod = nullptr;
     volatile LONG g_fullMapDamageReady = 0;
     volatile LONG g_fullMapDamageEnabled = 0;
     volatile LONG g_fullMapDamageTaskPending = 0;
+    volatile LONG g_fullMapDamageLastEnumerated = 0;
+    volatile LONG g_fullMapDamageLastModifiersApplied = 0;
+    volatile LONG g_fullMapDamageLastKilled = 0;
 }
 
 namespace
@@ -190,12 +195,30 @@ namespace
 
     const int kMaxFullMapDamageEnemies = 2048;
 
+    static bool ReadEnemyAlive(Il2CppObject *enemy, bool *alive)
+    {
+        Il2CppApi &api = ir::Api();
+        Il2CppException *exception = nullptr;
+        Il2CppObject *result = api.il2cpp_runtime_invoke(
+            g_enemyIsAliveMethod, enemy, nullptr, &exception);
+        void *value = result ? api.il2cpp_object_unbox(result) : nullptr;
+        if (exception || !value)
+            return false;
+
+        *alive = *(bool *)value;
+        return true;
+    }
+
     static void ApplyFullMapDamage(void *ud)
     {
         (void)ud;
         InterlockedExchange(&g_fullMapDamageTaskPending, 0);
         if (!InterlockedCompareExchange(&g_fullMapDamageEnabled, 0, 0))
             return;
+
+        InterlockedExchange(&g_fullMapDamageLastEnumerated, 0);
+        InterlockedExchange(&g_fullMapDamageLastModifiersApplied, 0);
+        InterlockedExchange(&g_fullMapDamageLastKilled, 0);
 
         Il2CppObject *objects[kMaxFullMapDamageEnemies] = {};
         unsigned int handles[kMaxFullMapDamageEnemies] = {};
@@ -204,31 +227,25 @@ namespace
         if (count <= 0)
             return;
 
-        int pinnedCount = 0;
         for (int i = 0; i < count; ++i)
         {
             handles[i] = ArkGcPin(objects[i]);
-            if (handles[i])
-                ++pinnedCount;
         }
 
         Il2CppApi &api = ir::Api();
-        int damagedCount = 0;
+        int modifierCount = 0;
+        int killedCount = 0;
         for (int i = 0; i < count; ++i)
         {
             Il2CppObject *enemy = ArkGcTarget(handles[i]);
             if (!enemy)
                 continue;
 
-            Il2CppException *exception = nullptr;
-            Il2CppObject *aliveResult = api.il2cpp_runtime_invoke(
-                g_enemyIsAliveMethod, enemy, nullptr, &exception);
-            void *aliveData = aliveResult
-                ? api.il2cpp_object_unbox(aliveResult) : nullptr;
-            if (exception || !aliveData || !*(bool *)aliveData)
+            bool alive = false;
+            if (!ReadEnemyAlive(enemy, &alive) || !alive)
                 continue;
 
-            exception = nullptr;
+            Il2CppException *exception = nullptr;
             Il2CppObject *locatedResult = api.il2cpp_runtime_invoke(
                 g_enemyIsLocatedMethod, enemy, nullptr, &exception);
             void *locatedData = locatedResult
@@ -239,11 +256,13 @@ namespace
             exception = nullptr;
             Il2CppObject *maxHpResult = api.il2cpp_runtime_invoke(
                 g_enemyGetMaxHpMethod, enemy, nullptr, &exception);
-            if (exception || !maxHpResult)
+            void *maxHpData = maxHpResult
+                ? api.il2cpp_object_unbox(maxHpResult) : nullptr;
+            if (exception || !maxHpData)
                 continue;
 
             FixedPoint maxHp = {};
-            memcpy(&maxHp, api.il2cpp_object_unbox(maxHpResult), sizeof(maxHp));
+            memcpy(&maxHp, maxHpData, sizeof(maxHp));
             if (maxHp.serializedValue <= 0)
                 continue;
 
@@ -263,31 +282,63 @@ namespace
             if (exception || !boxedModifier)
                 continue;
 
+            void *modifierData = api.il2cpp_object_unbox(boxedModifier);
+            if (!modifierData)
+                continue;
             GameModifier modifier = {};
-            memcpy(modifier.data, api.il2cpp_object_unbox(boxedModifier),
-                   sizeof(modifier));
+            memcpy(modifier.data, modifierData, sizeof(modifier));
 
             // Flags bypass damage recalculation, unhurtable checks, and death prevention.
-            const int sharedFlags = 8 | 16 | 32768;
+            const int sharedFlags = 8 | 16 | 8192 | 32768;
             memcpy(modifier.data + 0x2C, &sharedFlags, sizeof(sharedFlags));
 
             bool force = true;
             void *applyArgs[] = { &modifier, &force };
             exception = nullptr;
-            api.il2cpp_runtime_invoke(
+            Il2CppObject *applyResult = api.il2cpp_runtime_invoke(
                 g_entityApplyModifierMethod, enemy, applyArgs, &exception);
-            if (!exception)
-                ++damagedCount;
+            void *applyData = applyResult
+                ? api.il2cpp_object_unbox(applyResult) : nullptr;
+            bool applied = !exception && applyData && *(bool *)applyData;
+            if (applied)
+                ++modifierCount;
+
+            bool aliveKnown = ReadEnemyAlive(enemy, &alive);
+            if ((!aliveKnown || alive) && g_entitySetHpInternalMethod)
+            {
+                FixedPoint zeroHp = {};
+                bool forceHpChange = true;
+                bool noSource = true;
+                bool skipReborn = true;
+                void *setHpArgs[] = {
+                    &zeroHp, &forceHpChange, &noSource, &skipReborn
+                };
+                exception = nullptr;
+                api.il2cpp_runtime_invoke(
+                    g_entitySetHpInternalMethod, enemy, setHpArgs, &exception);
+                aliveKnown = ReadEnemyAlive(enemy, &alive);
+            }
+
+            if (!aliveKnown || alive)
+            {
+                FixedPoint zeroHp = {};
+                void *setHpArgs[] = { &zeroHp };
+                exception = nullptr;
+                api.il2cpp_runtime_invoke(
+                    g_entitySetHpDirectlyMethod, enemy, setHpArgs, &exception);
+                aliveKnown = ReadEnemyAlive(enemy, &alive);
+            }
+
+            if (aliveKnown && !alive)
+                ++killedCount;
         }
 
         for (int i = 0; i < count; ++i)
             ArkGcUnpin(handles[i]);
 
-        static LONG loggedFirstPulse = 0;
-        if (damagedCount > 0 &&
-            InterlockedCompareExchange(&loggedFirstPulse, 1, 0) == 0)
-            Log("[full-map-damage] 首次脉冲已命中 %d 个敌人（枚举到 %d 个）",
-                damagedCount, pinnedCount);
+        InterlockedExchange(&g_fullMapDamageLastEnumerated, count);
+        InterlockedExchange(&g_fullMapDamageLastModifiersApplied, modifierCount);
+        InterlockedExchange(&g_fullMapDamageLastKilled, killedCount);
     }
 }
 
@@ -875,12 +926,17 @@ void Mod_OnReady()
             g_modifierClass, "NewDamageModifierAfterCalculate", 7);
         g_entityApplyModifierMethod = ir::Api().il2cpp_class_get_method_from_name(
             g_entityClass, "ApplyModifier", 2);
+        g_entitySetHpInternalMethod = ir::Api().il2cpp_class_get_method_from_name(
+            g_entityClass, "SetHpInternal", 4);
+        g_entitySetHpDirectlyMethod = ir::Api().il2cpp_class_get_method_from_name(
+            g_entityClass, "SetHpDirectly", 1);
     }
 
     const bool fullMapDamageReady =
         g_enemyClass && g_enemyIsAliveMethod && g_enemyIsLocatedMethod &&
         g_enemyGetMaxHpMethod && g_modifierFactoryMethod &&
-        g_entityApplyModifierMethod && ArkGcAvailable() &&
+        g_entityApplyModifierMethod && g_entitySetHpDirectlyMethod &&
+        ArkGcAvailable() &&
         ir::Api().il2cpp_runtime_invoke && ir::Api().il2cpp_object_unbox;
     InterlockedExchange(&g_fullMapDamageReady, fullMapDamageReady ? 1 : 0);
     if (fullMapDamageReady)
@@ -1133,6 +1189,13 @@ void Mod_DrawPanelTabs()
             InterlockedExchange(&g_fullMapDamageEnabled, enabled ? 1 : 0);
         ImGui::EndDisabled();
         ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        LONG enumerated = InterlockedCompareExchange(
+            &g_fullMapDamageLastEnumerated, 0, 0);
+        LONG killed = InterlockedCompareExchange(&g_fullMapDamageLastKilled, 0, 0);
+        LONG applied = InterlockedCompareExchange(
+            &g_fullMapDamageLastModifiersApplied, 0, 0);
+        ImGui::Text("上次扫描 %ld 个，伤害生效 %ld 个，击杀 %ld 个",
+                    (long)enumerated, (long)applied, (long)killed);
         ImGui::EndTabItem();
     }
 
