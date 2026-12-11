@@ -115,6 +115,8 @@ namespace
     };
     typedef Il2CppObject *(*FindTargetsInRangeFn)(
         Il2CppObject *self, Vector2 pos, const MethodInfo *method);
+    typedef Il2CppObject *(*FindTargetsAtLocatableFn)(
+        Il2CppObject *self, Il2CppObject *locate, const MethodInfo *method);
     typedef Il2CppObject *(*FindTilesInRangeFn)(
         Il2CppObject *self, Vector2 pos, const MethodInfo *method);
     typedef Il2CppObject *(*GetRangeFn)(
@@ -133,6 +135,7 @@ namespace
     Il2CppClass *g_characterClass = nullptr;
     Il2CppClass *g_basicAttackClass = nullptr;
     Il2CppClass *g_rangeSelectorClass = nullptr;
+    Il2CppClass *g_targetSelectorClass = nullptr;
     Il2CppClass *g_globalRangeClass = nullptr;
     FieldInfo *g_selectorRangeField = nullptr;
     void *volatile g_originalGetAttackTime = nullptr;
@@ -151,6 +154,7 @@ namespace
     void *volatile g_originalCheckTargetInOriginRange = nullptr;
     void *volatile g_originalRangeSelectorCheckTargetIn = nullptr;
     void *volatile g_originalFindTargetsInRange = nullptr;
+    void *volatile g_originalFindTargetsAtLocatable = nullptr;
     void *volatile g_originalFindTilesInRange = nullptr;
     void *volatile g_originalGetRange = nullptr;
     volatile LONG g_globalAttackEnabled = 0;
@@ -266,9 +270,16 @@ static Il2CppObject *CreateGlobalRange(Il2CppObject *sourceRange)
         !api.il2cpp_object_get_class)
         return nullptr;
 
+    Il2CppClass *sourceClass = api.il2cpp_object_get_class(sourceRange);
+    for (Il2CppClass *klass = sourceClass; klass;
+         klass = api.il2cpp_class_get_parent(klass))
+    {
+        if (klass == g_globalRangeClass)
+            return sourceRange;
+    }
+
     Il2CppClass *componentClass = nullptr;
-    for (Il2CppClass *klass = api.il2cpp_class_get_parent(
-             api.il2cpp_object_get_class(sourceRange));
+    for (Il2CppClass *klass = api.il2cpp_class_get_parent(sourceClass);
          klass; klass = api.il2cpp_class_get_parent(klass))
     {
         const char *name = api.il2cpp_class_get_name(klass);
@@ -366,6 +377,37 @@ static void UpdateSelectorRange(Il2CppObject *selector)
         entry->globalRange = CreateGlobalRange(entry->originalRange);
     if (entry->globalRange)
         WriteSelectorRange(selector, entry->globalRange);
+}
+
+static MethodInfo *FindTargetSearchMethod(
+    Il2CppClass *targetSelectorClass, const char *parameterTypeName)
+{
+    Il2CppApi &api = ir::Api();
+    if (!targetSelectorClass || !parameterTypeName ||
+        !api.il2cpp_class_get_methods ||
+        !api.il2cpp_method_get_name || !api.il2cpp_method_get_param_count ||
+        !api.il2cpp_method_get_param || !api.il2cpp_class_from_il2cpp_type ||
+        !api.il2cpp_class_get_name)
+        return nullptr;
+
+    void *iterator = nullptr;
+    MethodInfo *method = nullptr;
+    while ((method = api.il2cpp_class_get_methods(targetSelectorClass, &iterator)))
+    {
+        const char *name = api.il2cpp_method_get_name(method);
+        if (!name || strcmp(name, "FindTargets_DISPOSE") != 0 ||
+            api.il2cpp_method_get_param_count(method) != 1)
+            continue;
+
+        Il2CppClass *parameterClass = api.il2cpp_class_from_il2cpp_type(
+            api.il2cpp_method_get_param(method, 0));
+        const char *parameterName = parameterClass
+            ? api.il2cpp_class_get_name(parameterClass) : nullptr;
+        if (parameterName && strcmp(parameterName, parameterTypeName) == 0)
+            return method;
+    }
+
+    return nullptr;
 }
 
 static FixedPoint HookGetAttackTime(Il2CppObject *self, const MethodInfo *method)
@@ -578,6 +620,23 @@ static Il2CppObject *HookRangeSelectorFindTargets(
     return original(self, pos, method);
 }
 
+static Il2CppObject *HookRangeSelectorFindTargetsAtLocatable(
+    Il2CppObject *self, Il2CppObject *locate, const MethodInfo *method)
+{
+    FindTargetsAtLocatableFn original =
+        (FindTargetsAtLocatableFn)InterlockedCompareExchangePointer(
+            &g_originalFindTargetsAtLocatable, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (FindTargetsAtLocatableFn)InterlockedCompareExchangePointer(
+            &g_originalFindTargetsAtLocatable, nullptr, nullptr);
+    }
+
+    UpdateSelectorRange(self);
+    return original(self, locate, method);
+}
+
 static Il2CppObject *HookRangeSelectorFindTiles(
     Il2CppObject *self, Vector2 pos, const MethodInfo *method)
 {
@@ -667,6 +726,8 @@ void Mod_OnReady()
         img, "Torappu.Battle.Abilities", "AbstractBasicAttack");
     g_rangeSelectorClass = ir::ClassFromNS(
         img, "Torappu.Battle", "RangeSelector");
+    g_targetSelectorClass = ir::ClassFromNS(
+        img, "Torappu.Battle", "TargetSelector");
     g_globalRangeClass = ir::ClassFromNS(
         img, "Torappu.Battle", "GlobalRange");
     if (g_rangeSelectorClass && ir::Api().il2cpp_class_get_field_from_name)
@@ -775,19 +836,35 @@ void Mod_OnReady()
             Log("[global-attack] RangeSelector.CheckTargetIn 挂钩失败");
         }
 
-        void *selectorSearchOriginal = ih::HookMethod(
-            "Torappu.Battle.RangeSelector", "DoFindTargets_DISPOSE", 1,
-            (void *)HookRangeSelectorFindTargets);
+        MethodInfo *targetSearchMethod =
+            FindTargetSearchMethod(g_targetSelectorClass, "Vector2");
+        MethodInfo *targetSearchLocatableMethod =
+            FindTargetSearchMethod(g_targetSelectorClass, "ILocatable");
+        void *selectorSearchOriginal = targetSearchMethod
+            ? ih::Detour(
+                  ((MethodInfoHeader *)targetSearchMethod)->methodPointer,
+                  (void *)HookRangeSelectorFindTargets)
+            : nullptr;
+        void *selectorSearchLocatableOriginal = targetSearchLocatableMethod
+            ? ih::Detour(
+                  ((MethodInfoHeader *)targetSearchLocatableMethod)->methodPointer,
+                  (void *)HookRangeSelectorFindTargetsAtLocatable)
+            : nullptr;
         if (selectorSearchOriginal)
-        {
             InterlockedExchangePointer(
                 &g_originalFindTargetsInRange, selectorSearchOriginal);
+        if (selectorSearchLocatableOriginal)
+            InterlockedExchangePointer(
+                &g_originalFindTargetsAtLocatable, selectorSearchLocatableOriginal);
+
+        if (selectorSearchOriginal && selectorSearchLocatableOriginal)
+        {
             InterlockedExchange(&g_attackSelectorSearchHookInstalled, 1);
-            Log("[global-attack] 已挂钩 RangeSelector.DoFindTargets_DISPOSE");
+            Log("[global-attack] 已挂钩 TargetSelector.FindTargets_DISPOSE 的两个入口");
         }
         else
         {
-            Log("[global-attack] RangeSelector.DoFindTargets_DISPOSE 挂钩失败");
+            Log("[global-attack] TargetSelector.FindTargets_DISPOSE 入口挂钩失败");
         }
 
         void *selectorTilesOriginal = ih::HookMethod(
