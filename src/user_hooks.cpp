@@ -41,6 +41,7 @@
 // （会引入静态 TLS 与 libstdc++ 依赖，见 main.cpp 顶部的手动映射约束）。
 // ============================================================================
 #include <windows.h>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 
@@ -177,7 +178,16 @@ static FixedPoint HookCalculateDamageNoEvent(
 
     LONG multiplier = InterlockedCompareExchange(&g_damageMultiplier, 0, 0);
     if (multiplier > 1)
-        damage.serializedValue *= multiplier;
+    {
+        if (damage.serializedValue > 0 &&
+            damage.serializedValue > LLONG_MAX / multiplier)
+            damage.serializedValue = LLONG_MAX;
+        else if (damage.serializedValue < 0 &&
+                 damage.serializedValue < LLONG_MIN / multiplier)
+            damage.serializedValue = LLONG_MIN;
+        else
+            damage.serializedValue *= multiplier;
+    }
     return damage;
 }
 
@@ -395,7 +405,7 @@ void Mod_DrawPanelTabs()
 
         ImGui::TextDisabled("仅增强干员造成的伤害，不影响敌方单位");
         ImGui::BeginDisabled(installed == 0);
-        if (ImGui::SliderInt("倍率", &multiplier, 1, 10, "x%d"))
+        if (ImGui::SliderInt("倍率", &multiplier, 1, 1000, "x%d"))
             InterlockedExchange(&g_damageMultiplier, (LONG)multiplier);
         ImGui::EndDisabled();
 
