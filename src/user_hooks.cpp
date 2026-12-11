@@ -108,9 +108,33 @@ namespace
         Il2CppObject *self, const void *option, const MethodInfo *method);
     typedef bool (*CheckTargetInOriginRangeFn)(
         Il2CppObject *self, Il2CppObject *target, const MethodInfo *method);
+    struct Vector2
+    {
+        float x;
+        float y;
+    };
+    typedef Il2CppObject *(*FindTargetsInRangeFn)(
+        Il2CppObject *self, Vector2 pos, const MethodInfo *method);
+    typedef Il2CppObject *(*FindTilesInRangeFn)(
+        Il2CppObject *self, Vector2 pos, const MethodInfo *method);
+    typedef Il2CppObject *(*GetRangeFn)(
+        Il2CppObject *self, const MethodInfo *method);
+
+    struct SelectorRangeOverride
+    {
+        Il2CppObject *selector;
+        Il2CppObject *originalRange;
+        Il2CppObject *globalRange;
+    };
+    const int kMaxSelectorRangeOverrides = 512;
+    SelectorRangeOverride g_selectorRangeOverrides[kMaxSelectorRangeOverrides] = {};
+    int g_selectorRangeOverrideCount = 0;
 
     Il2CppClass *g_characterClass = nullptr;
     Il2CppClass *g_basicAttackClass = nullptr;
+    Il2CppClass *g_rangeSelectorClass = nullptr;
+    Il2CppClass *g_globalRangeClass = nullptr;
+    FieldInfo *g_selectorRangeField = nullptr;
     void *volatile g_originalGetAttackTime = nullptr;
     volatile LONG g_attackSpeedPercent = 100;
     volatile LONG g_attackTimeHookInstalled = 0;
@@ -126,10 +150,16 @@ namespace
     void *volatile g_originalIsInHitRange = nullptr;
     void *volatile g_originalCheckTargetInOriginRange = nullptr;
     void *volatile g_originalRangeSelectorCheckTargetIn = nullptr;
+    void *volatile g_originalFindTargetsInRange = nullptr;
+    void *volatile g_originalFindTilesInRange = nullptr;
+    void *volatile g_originalGetRange = nullptr;
     volatile LONG g_globalAttackEnabled = 0;
     volatile LONG g_unitHitRangeHookInstalled = 0;
     volatile LONG g_attackSelectorRangeHookInstalled = 0;
     volatile LONG g_attackSelectorCheckHookInstalled = 0;
+    volatile LONG g_attackSelectorSearchHookInstalled = 0;
+    volatile LONG g_attackSelectorTilesHookInstalled = 0;
+    volatile LONG g_attackSelectorGetRangeHookInstalled = 0;
 }
 
 static FixedPoint ScaleFixedPoint(FixedPoint value, LONG multiplier)
@@ -192,6 +222,150 @@ static bool IsBasicAttackSelector(Il2CppObject *selector)
         klass = api.il2cpp_class_get_parent(klass);
     }
     return false;
+}
+
+static Il2CppObject *ReadSelectorRange(Il2CppObject *selector)
+{
+    Il2CppObject *range = nullptr;
+    if (selector)
+        memcpy(&range, (const unsigned char *)selector + 0x30, sizeof(range));
+    return range;
+}
+
+static void WriteSelectorRange(Il2CppObject *selector, Il2CppObject *range)
+{
+    if (!selector || !range)
+        return;
+
+    if (g_selectorRangeField && ir::Api().il2cpp_field_set_value_object)
+        ir::Api().il2cpp_field_set_value_object(
+            selector, g_selectorRangeField, range);
+    else
+        memcpy((unsigned char *)selector + 0x30, &range, sizeof(range));
+}
+
+static SelectorRangeOverride *FindSelectorRangeOverride(Il2CppObject *selector)
+{
+    for (int i = 0; i < g_selectorRangeOverrideCount; ++i)
+    {
+        if (g_selectorRangeOverrides[i].selector == selector)
+            return &g_selectorRangeOverrides[i];
+    }
+    return nullptr;
+}
+
+static Il2CppObject *CreateGlobalRange(Il2CppObject *sourceRange)
+{
+    Il2CppApi &api = ir::Api();
+    if (!sourceRange || !g_globalRangeClass ||
+        !api.il2cpp_class_get_method_from_name ||
+        !api.il2cpp_runtime_invoke || !api.il2cpp_class_get_type ||
+        !api.il2cpp_type_get_object || !api.il2cpp_class_get_parent ||
+        !api.il2cpp_class_get_name || !api.il2cpp_class_get_namespace ||
+        !api.il2cpp_class_get_image || !api.il2cpp_class_from_name ||
+        !api.il2cpp_object_get_class)
+        return nullptr;
+
+    Il2CppClass *componentClass = nullptr;
+    for (Il2CppClass *klass = api.il2cpp_class_get_parent(
+             api.il2cpp_object_get_class(sourceRange));
+         klass; klass = api.il2cpp_class_get_parent(klass))
+    {
+        const char *name = api.il2cpp_class_get_name(klass);
+        const char *namespaze = api.il2cpp_class_get_namespace(klass);
+        if (name && namespaze && strcmp(name, "Component") == 0 &&
+            strcmp(namespaze, "UnityEngine") == 0)
+        {
+            componentClass = klass;
+            break;
+        }
+    }
+    Il2CppImage *unityImage = componentClass
+        ? api.il2cpp_class_get_image(componentClass) : nullptr;
+    Il2CppClass *gameObjectClass = unityImage
+        ? api.il2cpp_class_from_name(unityImage, "UnityEngine", "GameObject")
+        : nullptr;
+    if (!componentClass || !gameObjectClass)
+        return nullptr;
+
+    MethodInfo *getGameObject = api.il2cpp_class_get_method_from_name(
+        componentClass, "get_gameObject", 0);
+    MethodInfo *addComponent = api.il2cpp_class_get_method_from_name(
+        gameObjectClass, "AddComponent", 1);
+    if (!getGameObject || !addComponent)
+        return nullptr;
+
+    Il2CppException *exception = nullptr;
+    Il2CppObject *gameObject = api.il2cpp_runtime_invoke(
+        getGameObject, sourceRange, nullptr, &exception);
+    if (exception || !gameObject)
+        return nullptr;
+
+    Il2CppObject *typeObject = api.il2cpp_type_get_object(
+        api.il2cpp_class_get_type(g_globalRangeClass));
+    if (!typeObject)
+        return nullptr;
+
+    void *addArgs[] = { typeObject };
+    Il2CppObject *globalRange = api.il2cpp_runtime_invoke(
+        addComponent, gameObject, addArgs, &exception);
+    if (exception || !globalRange)
+        return nullptr;
+
+    MethodInfo *reset = api.il2cpp_class_get_method_from_name(
+        api.il2cpp_class_get_parent(g_globalRangeClass), "Reset", 2);
+    if (reset)
+    {
+        unsigned char options[0x28] = {};
+        void *resetArgs[] = { options, nullptr };
+        api.il2cpp_runtime_invoke(reset, globalRange, resetArgs, &exception);
+        if (exception)
+            return nullptr;
+    }
+
+    return globalRange;
+}
+
+static void UpdateSelectorRange(Il2CppObject *selector)
+{
+    if (!IsBasicAttackSelector(selector))
+        return;
+
+    const bool enabled =
+        InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) != 0;
+    Il2CppObject *currentRange = ReadSelectorRange(selector);
+    if (!currentRange)
+        return;
+
+    SelectorRangeOverride *entry = FindSelectorRangeOverride(selector);
+    if (!entry)
+    {
+        if (g_selectorRangeOverrideCount >= kMaxSelectorRangeOverrides)
+            return;
+
+        entry = &g_selectorRangeOverrides[g_selectorRangeOverrideCount++];
+        entry->selector = selector;
+        entry->originalRange = currentRange;
+        entry->globalRange = nullptr;
+    }
+    else if (currentRange != entry->globalRange)
+    {
+        // The game can reset a selector and replace its range during battle.
+        entry->originalRange = currentRange;
+        entry->globalRange = nullptr;
+    }
+
+    if (!enabled)
+    {
+        if (entry->globalRange && currentRange == entry->globalRange)
+            WriteSelectorRange(selector, entry->originalRange);
+        return;
+    }
+
+    if (!entry->globalRange)
+        entry->globalRange = CreateGlobalRange(entry->originalRange);
+    if (entry->globalRange)
+        WriteSelectorRange(selector, entry->globalRange);
 }
 
 static FixedPoint HookGetAttackTime(Il2CppObject *self, const MethodInfo *method)
@@ -387,6 +561,56 @@ static bool HookRangeSelectorCheckTargetIn(
     return original(self, target, method);
 }
 
+static Il2CppObject *HookRangeSelectorFindTargets(
+    Il2CppObject *self, Vector2 pos, const MethodInfo *method)
+{
+    FindTargetsInRangeFn original =
+        (FindTargetsInRangeFn)InterlockedCompareExchangePointer(
+            &g_originalFindTargetsInRange, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (FindTargetsInRangeFn)InterlockedCompareExchangePointer(
+            &g_originalFindTargetsInRange, nullptr, nullptr);
+    }
+
+    UpdateSelectorRange(self);
+    return original(self, pos, method);
+}
+
+static Il2CppObject *HookRangeSelectorFindTiles(
+    Il2CppObject *self, Vector2 pos, const MethodInfo *method)
+{
+    FindTilesInRangeFn original =
+        (FindTilesInRangeFn)InterlockedCompareExchangePointer(
+            &g_originalFindTilesInRange, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (FindTilesInRangeFn)InterlockedCompareExchangePointer(
+            &g_originalFindTilesInRange, nullptr, nullptr);
+    }
+
+    UpdateSelectorRange(self);
+    return original(self, pos, method);
+}
+
+static Il2CppObject *HookRangeSelectorGetRange(
+    Il2CppObject *self, const MethodInfo *method)
+{
+    GetRangeFn original = (GetRangeFn)InterlockedCompareExchangePointer(
+        &g_originalGetRange, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (GetRangeFn)InterlockedCompareExchangePointer(
+            &g_originalGetRange, nullptr, nullptr);
+    }
+
+    UpdateSelectorRange(self);
+    return original(self, method);
+}
+
 // 渲染线程侧：提交一个请求（只写槽，不执行）
 static void PostRequest(ReqKind kind, const char *text)
 {
@@ -441,6 +665,14 @@ void Mod_OnReady()
     g_characterClass = ir::ClassFromNS(img, "Torappu.Battle", "Character");
     g_basicAttackClass = ir::ClassFromNS(
         img, "Torappu.Battle.Abilities", "AbstractBasicAttack");
+    g_rangeSelectorClass = ir::ClassFromNS(
+        img, "Torappu.Battle", "RangeSelector");
+    g_globalRangeClass = ir::ClassFromNS(
+        img, "Torappu.Battle", "GlobalRange");
+    if (g_rangeSelectorClass && ir::Api().il2cpp_class_get_field_from_name)
+        g_selectorRangeField = ir::Api().il2cpp_class_get_field_from_name(
+            g_rangeSelectorClass, "m_range");
+
     if (!g_characterClass)
     {
         Log("[attack-speed] 找不到 Torappu.Battle.Character，未安装攻速钩子");
@@ -542,10 +774,57 @@ void Mod_OnReady()
         {
             Log("[global-attack] RangeSelector.CheckTargetIn 挂钩失败");
         }
+
+        void *selectorSearchOriginal = ih::HookMethod(
+            "Torappu.Battle.RangeSelector", "DoFindTargets_DISPOSE", 1,
+            (void *)HookRangeSelectorFindTargets);
+        if (selectorSearchOriginal)
+        {
+            InterlockedExchangePointer(
+                &g_originalFindTargetsInRange, selectorSearchOriginal);
+            InterlockedExchange(&g_attackSelectorSearchHookInstalled, 1);
+            Log("[global-attack] 已挂钩 RangeSelector.DoFindTargets_DISPOSE");
+        }
+        else
+        {
+            Log("[global-attack] RangeSelector.DoFindTargets_DISPOSE 挂钩失败");
+        }
+
+        void *selectorTilesOriginal = ih::HookMethod(
+            "Torappu.Battle.RangeSelector", "FindTiles", 1,
+            (void *)HookRangeSelectorFindTiles);
+        if (selectorTilesOriginal)
+        {
+            InterlockedExchangePointer(
+                &g_originalFindTilesInRange, selectorTilesOriginal);
+            InterlockedExchange(&g_attackSelectorTilesHookInstalled, 1);
+            Log("[global-attack] 已挂钩 RangeSelector.FindTiles");
+        }
+        else
+        {
+            Log("[global-attack] RangeSelector.FindTiles 挂钩失败");
+        }
+
+        void *selectorGetRangeOriginal = ih::HookMethod(
+            "Torappu.Battle.RangeSelector", "get_range", 0,
+            (void *)HookRangeSelectorGetRange);
+        if (selectorGetRangeOriginal)
+        {
+            InterlockedExchangePointer(
+                &g_originalGetRange, selectorGetRangeOriginal);
+            InterlockedExchange(&g_attackSelectorGetRangeHookInstalled, 1);
+            Log("[global-attack] 已挂钩 RangeSelector.get_range");
+        }
+        else
+        {
+            Log("[global-attack] RangeSelector.get_range 挂钩失败");
+        }
     }
 
     if (!g_basicAttackClass)
         Log("[global-attack] 找不到 Torappu.Battle.Abilities.AbstractBasicAttack，普通攻击范围钩子不可用");
+    if (!g_rangeSelectorClass || !g_selectorRangeField || !g_globalRangeClass)
+        Log("[global-attack] RangeSelector.m_range 或 GlobalRange 类型不可用，范围替换无法工作");
 
     // ---- 示例：拿一个泛型单例的实例 ----
     // 很多 Unity 游戏用 SingletonMonoBehaviour<T>，实例存在基类的静态字段 s_instance 上，
@@ -673,8 +952,11 @@ void Mod_DrawPanelTabs()
             &g_attackSelectorRangeHookInstalled, 0, 0);
         LONG selectorCheckInstalled = InterlockedCompareExchange(
             &g_attackSelectorCheckHookInstalled, 0, 0);
+        LONG selectorSearchInstalled = InterlockedCompareExchange(
+            &g_attackSelectorSearchHookInstalled, 0, 0);
         LONG installed = unitRangeInstalled && selectorRangeInstalled &&
-            selectorCheckInstalled && g_basicAttackClass;
+            selectorCheckInstalled && selectorSearchInstalled &&
+            g_basicAttackClass && g_globalRangeClass && g_selectorRangeField;
         bool enabled = InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) != 0;
 
         ImGui::TextDisabled("开启后干员的攻击范围判定视为全图");
