@@ -52,6 +52,7 @@
 #include "probe.h"
 
 namespace ir = il2cpp::runtime;
+namespace ih = il2cpp::hook;
 
 extern void Log(const char *fmt, ...);   // main.cpp
 
@@ -80,6 +81,62 @@ namespace
     // 上一次 dump 的结果摘要（面板回显）
     char   g_lastResult[256] = { 0 };
     volatile LONG g_hasResult = 0;
+
+    struct FixedPoint
+    {
+        int64_t serializedValue;
+    };
+
+    typedef FixedPoint (*GetAttackTimeFn)(Il2CppObject *self, const MethodInfo *method);
+
+    Il2CppClass *g_characterClass = nullptr;
+    void *volatile g_originalGetAttackTime = nullptr;
+    volatile LONG g_attackSpeedPercent = 100;
+    volatile LONG g_attackTimeHookInstalled = 0;
+}
+
+static bool IsCharacterEntity(Il2CppObject *self)
+{
+    if (!self || !g_characterClass)
+        return false;
+
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_object_get_class || !api.il2cpp_class_get_parent)
+        return false;
+
+    Il2CppClass *klass = api.il2cpp_object_get_class(self);
+    while (klass)
+    {
+        if (klass == g_characterClass)
+            return true;
+        klass = api.il2cpp_class_get_parent(klass);
+    }
+    return false;
+}
+
+static FixedPoint HookGetAttackTime(Il2CppObject *self, const MethodInfo *method)
+{
+    GetAttackTimeFn original = (GetAttackTimeFn)InterlockedCompareExchangePointer(
+        &g_originalGetAttackTime, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (GetAttackTimeFn)InterlockedCompareExchangePointer(
+            &g_originalGetAttackTime, nullptr, nullptr);
+    }
+
+    FixedPoint interval = original(self, method);
+    if (!IsCharacterEntity(self))
+        return interval;
+
+    LONG percent = InterlockedCompareExchange(&g_attackSpeedPercent, 0, 0);
+    if (percent > 0 && percent != 100)
+    {
+        interval.serializedValue =
+            (interval.serializedValue / percent) * 100 +
+            (interval.serializedValue % percent) * 100 / percent;
+    }
+    return interval;
 }
 
 // 渲染线程侧：提交一个请求（只写槽，不执行）
@@ -132,6 +189,27 @@ void Mod_OnReady()
     // ---- 示例：确认游戏主程序集找得到 ----
     Il2CppImage *img = ir::Image(MOD_MAIN_IMAGE);
     Log("[user] 主程序集镜像 %s = %p", MOD_MAIN_IMAGE, (void *)img);
+
+    g_characterClass = ir::ClassFromNS(img, "Torappu.Battle", "Character");
+    if (!g_characterClass)
+    {
+        Log("[attack-speed] 找不到 Torappu.Battle.Character，未安装攻速钩子");
+    }
+    else
+    {
+        void *original = ih::HookMethod(
+            "Torappu.Battle.Entity", "get_attackTime", 0, (void *)HookGetAttackTime);
+        if (original)
+        {
+            InterlockedExchangePointer(&g_originalGetAttackTime, original);
+            InterlockedExchange(&g_attackTimeHookInstalled, 1);
+            Log("[attack-speed] 已挂钩 Entity.get_attackTime，仅影响 Character 子类");
+        }
+        else
+        {
+            Log("[attack-speed] Entity.get_attackTime 挂钩失败");
+        }
+    }
 
     // ---- 示例：拿一个泛型单例的实例 ----
     // 很多 Unity 游戏用 SingletonMonoBehaviour<T>，实例存在基类的静态字段 s_instance 上，
@@ -193,6 +271,28 @@ void Mod_OnGameThread()
 // 渲染线程，在面板 TabBar 里追加你自己的 tab
 void Mod_DrawPanelTabs()
 {
+    if (ImGui::BeginTabItem("攻速倍率"))
+    {
+        LONG installed = InterlockedCompareExchange(&g_attackTimeHookInstalled, 0, 0);
+        LONG percent = InterlockedCompareExchange(&g_attackSpeedPercent, 0, 0);
+        float multiplier = percent / 100.0f;
+
+        ImGui::TextDisabled("仅影响干员，不影响敌方单位");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::SliderFloat("倍率", &multiplier, 0.25f, 5.0f, "x%.2f"))
+        {
+            LONG newPercent = (LONG)(multiplier * 100.0f + 0.5f);
+            InterlockedExchange(&g_attackSpeedPercent, newPercent);
+        }
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前倍率：x%.2f", multiplier);
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "攻速钩子未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
     if (!ImGui::BeginTabItem("我的功能"))
         return;
 
