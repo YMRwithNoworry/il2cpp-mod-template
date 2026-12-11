@@ -100,6 +100,8 @@ namespace
     typedef FixedPoint (*GetAttackTimeFn)(Il2CppObject *self, const MethodInfo *method);
     typedef FixedPoint (*CalculateDamageNoEventFn)(
         Il2CppObject *target, Il2CppObject *source, DamageAttackInfo atkInfo, const MethodInfo *method);
+    typedef bool (*IsInHitRangeFn)(
+        Il2CppObject *self, const void *option, const MethodInfo *method);
 
     Il2CppClass *g_characterClass = nullptr;
     void *volatile g_originalGetAttackTime = nullptr;
@@ -108,6 +110,9 @@ namespace
     void *volatile g_originalCalculateDamageNoEvent = nullptr;
     volatile LONG g_damageMultiplier = 1;
     volatile LONG g_damageHookInstalled = 0;
+    void *volatile g_originalIsInHitRange = nullptr;
+    volatile LONG g_globalAttackEnabled = 0;
+    volatile LONG g_globalAttackHookInstalled = 0;
 }
 
 static bool IsCharacterEntity(Il2CppObject *self)
@@ -174,6 +179,32 @@ static FixedPoint HookCalculateDamageNoEvent(
     if (multiplier > 1)
         damage.serializedValue *= multiplier;
     return damage;
+}
+
+static bool HookIsInHitRange(
+    Il2CppObject *self, const void *option, const MethodInfo *method)
+{
+    IsInHitRangeFn original = (IsInHitRangeFn)InterlockedCompareExchangePointer(
+        &g_originalIsInHitRange, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (IsInHitRangeFn)InterlockedCompareExchangePointer(
+            &g_originalIsInHitRange, nullptr, nullptr);
+    }
+
+    if (InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) &&
+        IsCharacterEntity(self) && option)
+    {
+        // HitRangeOption.purposeMask sits at 0x3C. Only bypass damage range
+        // checks, leaving healing and EP range checks to the game.
+        uint32_t purposeMask = 0;
+        memcpy(&purposeMask, (const unsigned char *)option + 0x3C, sizeof(purposeMask));
+        if (purposeMask & (1u | 4u)) // DAMAGE | EP_DAMAGE
+            return true;
+    }
+
+    return original(self, option, method);
 }
 
 // 渲染线程侧：提交一个请求（只写槽，不执行）
@@ -259,6 +290,19 @@ void Mod_OnReady()
         else
         {
             Log("[damage] BattleFormula.CalculateDamageNoEvent 挂钩失败");
+        }
+
+        void *rangeOriginal = ih::HookMethod(
+            "Torappu.Battle.Entity", "IsInHitRange", 1, (void *)HookIsInHitRange);
+        if (rangeOriginal)
+        {
+            InterlockedExchangePointer(&g_originalIsInHitRange, rangeOriginal);
+            InterlockedExchange(&g_globalAttackHookInstalled, 1);
+            Log("[global-attack] 已挂钩 Entity.IsInHitRange，仅影响 Character 子类");
+        }
+        else
+        {
+            Log("[global-attack] Entity.IsInHitRange 挂钩失败");
         }
     }
 
@@ -359,6 +403,24 @@ void Mod_DrawPanelTabs()
             ImGui::Text("当前倍率：x%ld", (long)multiplier);
         else
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "伤害钩子未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("全图攻击"))
+    {
+        LONG installed = InterlockedCompareExchange(&g_globalAttackHookInstalled, 0, 0);
+        bool enabled = InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) != 0;
+
+        ImGui::TextDisabled("开启后干员的攻击范围判定视为全图");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::Checkbox("启用全图攻击", &enabled))
+            InterlockedExchange(&g_globalAttackEnabled, enabled ? 1 : 0);
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "全图攻击钩子未就绪，查看日志");
         ImGui::EndTabItem();
     }
 
