@@ -1036,7 +1036,7 @@ void Mod_DrawPanelTabs()
             g_basicAttackClass && g_globalRangeClass && g_selectorRangeField;
         bool enabled = InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) != 0;
 
-        ImGui::TextDisabled("开启后干员的攻击范围判定视为全图");
+        ImGui::TextDisabled("开启后干员攻击范围与选敌范围覆盖全图");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::Checkbox("启用全图攻击", &enabled))
             InterlockedExchange(&g_globalAttackEnabled, enabled ? 1 : 0);
