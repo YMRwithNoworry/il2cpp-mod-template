@@ -103,8 +103,11 @@ namespace
         Il2CppObject *target, Il2CppObject *source, DamageAttackInfo atkInfo, const MethodInfo *method);
     typedef bool (*IsInHitRangeFn)(
         Il2CppObject *self, const void *option, const MethodInfo *method);
+    typedef bool (*CheckTargetInOriginRangeFn)(
+        Il2CppObject *self, Il2CppObject *target, const MethodInfo *method);
 
     Il2CppClass *g_characterClass = nullptr;
+    Il2CppClass *g_basicAttackClass = nullptr;
     void *volatile g_originalGetAttackTime = nullptr;
     volatile LONG g_attackSpeedPercent = 100;
     volatile LONG g_attackTimeHookInstalled = 0;
@@ -112,8 +115,12 @@ namespace
     volatile LONG g_damageMultiplier = 1;
     volatile LONG g_damageHookInstalled = 0;
     void *volatile g_originalIsInHitRange = nullptr;
+    void *volatile g_originalCheckTargetInOriginRange = nullptr;
+    void *volatile g_originalRangeSelectorCheckTargetIn = nullptr;
     volatile LONG g_globalAttackEnabled = 0;
-    volatile LONG g_globalAttackHookInstalled = 0;
+    volatile LONG g_unitHitRangeHookInstalled = 0;
+    volatile LONG g_attackSelectorRangeHookInstalled = 0;
+    volatile LONG g_attackSelectorCheckHookInstalled = 0;
 }
 
 static bool IsCharacterEntity(Il2CppObject *self)
@@ -129,6 +136,33 @@ static bool IsCharacterEntity(Il2CppObject *self)
     while (klass)
     {
         if (klass == g_characterClass)
+            return true;
+        klass = api.il2cpp_class_get_parent(klass);
+    }
+    return false;
+}
+
+static bool IsBasicAttackSelector(Il2CppObject *selector)
+{
+    if (!selector || !g_characterClass || !g_basicAttackClass)
+        return false;
+
+    Il2CppObject *owner = nullptr;
+    Il2CppObject *ability = nullptr;
+    const unsigned char *selectorBytes = (const unsigned char *)selector;
+    memcpy(&owner, selectorBytes + 0x20, sizeof(owner));
+    memcpy(&ability, selectorBytes + 0x28, sizeof(ability));
+    if (!IsCharacterEntity(owner) || !ability)
+        return false;
+
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_object_get_class || !api.il2cpp_class_get_parent)
+        return false;
+
+    Il2CppClass *klass = api.il2cpp_object_get_class(ability);
+    while (klass)
+    {
+        if (klass == g_basicAttackClass)
             return true;
         klass = api.il2cpp_class_get_parent(klass);
     }
@@ -217,6 +251,48 @@ static bool HookIsInHitRange(
     return original(self, option, method);
 }
 
+static bool HookCheckTargetInOriginRange(
+    Il2CppObject *self, Il2CppObject *target, const MethodInfo *method)
+{
+    CheckTargetInOriginRangeFn original =
+        (CheckTargetInOriginRangeFn)InterlockedCompareExchangePointer(
+            &g_originalCheckTargetInOriginRange, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (CheckTargetInOriginRangeFn)InterlockedCompareExchangePointer(
+            &g_originalCheckTargetInOriginRange, nullptr, nullptr);
+    }
+
+    if (target &&
+        InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) &&
+        IsBasicAttackSelector(self))
+        return true;
+
+    return original(self, target, method);
+}
+
+static bool HookRangeSelectorCheckTargetIn(
+    Il2CppObject *self, Il2CppObject *target, const MethodInfo *method)
+{
+    CheckTargetInOriginRangeFn original =
+        (CheckTargetInOriginRangeFn)InterlockedCompareExchangePointer(
+            &g_originalRangeSelectorCheckTargetIn, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (CheckTargetInOriginRangeFn)InterlockedCompareExchangePointer(
+            &g_originalRangeSelectorCheckTargetIn, nullptr, nullptr);
+    }
+
+    if (target &&
+        InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) &&
+        IsBasicAttackSelector(self))
+        return true;
+
+    return original(self, target, method);
+}
+
 // 渲染线程侧：提交一个请求（只写槽，不执行）
 static void PostRequest(ReqKind kind, const char *text)
 {
@@ -269,6 +345,8 @@ void Mod_OnReady()
     Log("[user] 主程序集镜像 %s = %p", MOD_MAIN_IMAGE, (void *)img);
 
     g_characterClass = ir::ClassFromNS(img, "Torappu.Battle", "Character");
+    g_basicAttackClass = ir::ClassFromNS(
+        img, "Torappu.Battle.Abilities", "AbstractBasicAttack");
     if (!g_characterClass)
     {
         Log("[attack-speed] 找不到 Torappu.Battle.Character，未安装攻速钩子");
@@ -302,19 +380,52 @@ void Mod_OnReady()
             Log("[damage] BattleFormula.CalculateDamageNoEvent 挂钩失败");
         }
 
-        void *rangeOriginal = ih::HookMethod(
-            "Torappu.Battle.Entity", "IsInHitRange", 1, (void *)HookIsInHitRange);
-        if (rangeOriginal)
+        void *unitRangeOriginal = ih::HookMethod(
+            "Torappu.Battle.Unit", "IsInHitRange", 1, (void *)HookIsInHitRange);
+        if (unitRangeOriginal)
         {
-            InterlockedExchangePointer(&g_originalIsInHitRange, rangeOriginal);
-            InterlockedExchange(&g_globalAttackHookInstalled, 1);
-            Log("[global-attack] 已挂钩 Entity.IsInHitRange，仅影响 Character 子类");
+            InterlockedExchangePointer(&g_originalIsInHitRange, unitRangeOriginal);
+            InterlockedExchange(&g_unitHitRangeHookInstalled, 1);
+            Log("[global-attack] 已挂钩 Unit.IsInHitRange，仅影响 Character 子类");
         }
         else
         {
-            Log("[global-attack] Entity.IsInHitRange 挂钩失败");
+            Log("[global-attack] Unit.IsInHitRange 挂钩失败");
+        }
+
+        void *selectorRangeOriginal = ih::HookMethod(
+            "Torappu.Battle.RangeSelector", "CheckTargetInOriginRange", 1,
+            (void *)HookCheckTargetInOriginRange);
+        if (selectorRangeOriginal)
+        {
+            InterlockedExchangePointer(
+                &g_originalCheckTargetInOriginRange, selectorRangeOriginal);
+            InterlockedExchange(&g_attackSelectorRangeHookInstalled, 1);
+            Log("[global-attack] 已挂钩 RangeSelector.CheckTargetInOriginRange，仅影响干员普通攻击选择器");
+        }
+        else
+        {
+            Log("[global-attack] RangeSelector.CheckTargetInOriginRange 挂钩失败");
+        }
+
+        void *selectorCheckOriginal = ih::HookMethod(
+            "Torappu.Battle.RangeSelector", "CheckTargetIn", 1,
+            (void *)HookRangeSelectorCheckTargetIn);
+        if (selectorCheckOriginal)
+        {
+            InterlockedExchangePointer(
+                &g_originalRangeSelectorCheckTargetIn, selectorCheckOriginal);
+            InterlockedExchange(&g_attackSelectorCheckHookInstalled, 1);
+            Log("[global-attack] 已挂钩 RangeSelector.CheckTargetIn，仅影响干员普通攻击选择器");
+        }
+        else
+        {
+            Log("[global-attack] RangeSelector.CheckTargetIn 挂钩失败");
         }
     }
+
+    if (!g_basicAttackClass)
+        Log("[global-attack] 找不到 Torappu.Battle.Abilities.AbstractBasicAttack，普通攻击范围钩子不可用");
 
     // ---- 示例：拿一个泛型单例的实例 ----
     // 很多 Unity 游戏用 SingletonMonoBehaviour<T>，实例存在基类的静态字段 s_instance 上，
@@ -418,7 +529,14 @@ void Mod_DrawPanelTabs()
 
     if (ImGui::BeginTabItem("全图攻击"))
     {
-        LONG installed = InterlockedCompareExchange(&g_globalAttackHookInstalled, 0, 0);
+        LONG unitRangeInstalled = InterlockedCompareExchange(
+            &g_unitHitRangeHookInstalled, 0, 0);
+        LONG selectorRangeInstalled = InterlockedCompareExchange(
+            &g_attackSelectorRangeHookInstalled, 0, 0);
+        LONG selectorCheckInstalled = InterlockedCompareExchange(
+            &g_attackSelectorCheckHookInstalled, 0, 0);
+        LONG installed = unitRangeInstalled && selectorRangeInstalled &&
+            selectorCheckInstalled && g_basicAttackClass;
         bool enabled = InterlockedCompareExchange(&g_globalAttackEnabled, 0, 0) != 0;
 
         ImGui::TextDisabled("开启后干员的攻击范围判定视为全图");
