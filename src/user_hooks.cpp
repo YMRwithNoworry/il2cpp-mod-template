@@ -104,6 +104,8 @@ namespace
     typedef FixedPoint (*GetFixedPointFn)(Il2CppObject *self, const MethodInfo *method);
     typedef void (*CardOnTickFn)(
         Il2CppObject *self, FixedPoint deltaTime, const MethodInfo *method);
+    typedef Il2CppObject *(*WaitForPostDelayFn)(
+        Il2CppObject *self, Il2CppObject *wave, const MethodInfo *method);
     typedef void (*SetFixedPointFn)(
         Il2CppObject *self, FixedPoint value, const MethodInfo *method);
     typedef FixedPoint (*CalculateDamageNoEventFn)(
@@ -152,6 +154,9 @@ namespace
     void *volatile g_originalCardOnTick = nullptr;
     volatile LONG g_deployCooldownHookInstalled = 0;
     volatile LONG g_instantDeployEnabled = 0;
+    void *volatile g_originalWaitForPostDelay = nullptr;
+    volatile LONG g_waveDelayHookInstalled = 0;
+    volatile LONG g_skipWaveDelayEnabled = 0;
     void *volatile g_originalGetHp = nullptr;
     void *volatile g_originalSetHp = nullptr;
     void *volatile g_originalGetMaxHp = nullptr;
@@ -274,6 +279,24 @@ static void HookCardOnTick(
         }
     }
 
+}
+
+static Il2CppObject *HookWaitForPostDelay(
+    Il2CppObject *self, Il2CppObject *wave, const MethodInfo *method)
+{
+    WaitForPostDelayFn original = (WaitForPostDelayFn)
+        InterlockedCompareExchangePointer(
+            &g_originalWaitForPostDelay, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (WaitForPostDelayFn)InterlockedCompareExchangePointer(
+            &g_originalWaitForPostDelay, nullptr, nullptr);
+    }
+
+    if (InterlockedCompareExchange(&g_skipWaveDelayEnabled, 0, 0))
+        return nullptr;
+    return original(self, wave, method);
 }
 
 namespace
@@ -1025,6 +1048,33 @@ void Mod_OnReady()
         Log("[deploy-cooldown] 初始化失败，干员卡计时器或冷却接口不可用");
     }
 
+    Il2CppClass *schedulerClass = ir::ClassFromNS(
+        img, "Torappu.Battle", "Scheduler");
+    Il2CppClass *defaultWaveHandlerClass = FindNestedClass(
+        schedulerClass, "DefaultWaveHandler");
+    MethodInfo *waitForPostDelayMethod = defaultWaveHandlerClass &&
+        api.il2cpp_class_get_method_from_name
+        ? api.il2cpp_class_get_method_from_name(
+            defaultWaveHandlerClass, "WaitForPostDelay", 1)
+        : nullptr;
+    void *waitForPostDelayPointer = waitForPostDelayMethod
+        ? ((MethodInfoHeader *)waitForPostDelayMethod)->methodPointer
+        : nullptr;
+    void *waitForPostDelayOriginal = waitForPostDelayPointer
+        ? ih::Detour(waitForPostDelayPointer, (void *)HookWaitForPostDelay)
+        : nullptr;
+    if (waitForPostDelayOriginal)
+    {
+        InterlockedExchangePointer(
+            &g_originalWaitForPostDelay, waitForPostDelayOriginal);
+        InterlockedExchange(&g_waveDelayHookInstalled, 1);
+        Log("[wave-delay] 已挂钩 Scheduler.DefaultWaveHandler.WaitForPostDelay");
+    }
+    else
+    {
+        Log("[wave-delay] 初始化失败，无法找到波次结束等待接口");
+    }
+
     g_characterClass = ir::ClassFromNS(img, "Torappu.Battle", "Character");
     g_enemyClass = ir::ClassFromNS(img, "Torappu.Battle", "Enemy");
     g_entityClass = ir::ClassFromNS(img, "Torappu.Battle", "Entity");
@@ -1306,6 +1356,27 @@ void Mod_OnGameThread()
 // 渲染线程，在面板 TabBar 里追加你自己的 tab
 void Mod_DrawPanelTabs()
 {
+    if (ImGui::BeginTabItem("波次间隔"))
+    {
+        LONG installed = InterlockedCompareExchange(
+            &g_waveDelayHookInstalled, 0, 0);
+        bool enabled = InterlockedCompareExchange(
+            &g_skipWaveDelayEnabled, 0, 0) != 0;
+
+        ImGui::TextDisabled("跳过波次结束后的等待，不改变同一波内的出怪节奏");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::Checkbox("消除波次间等待", &enabled))
+            InterlockedExchange(&g_skipWaveDelayEnabled, enabled ? 1 : 0);
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
+                               "波次等待接口未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
     if (ImGui::BeginTabItem("部署冷却"))
     {
         LONG installed = InterlockedCompareExchange(
