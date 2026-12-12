@@ -554,9 +554,12 @@ static Il2CppObject *CreateGlobalRange(Il2CppObject *sourceRange)
     Il2CppApi &api = ir::Api();
     if (!sourceRange || !g_globalRangeClass ||
         !api.il2cpp_class_get_method_from_name ||
+        !api.il2cpp_class_get_methods || !api.il2cpp_method_get_name ||
+        !api.il2cpp_method_get_param_count || !api.il2cpp_method_get_param ||
+        !api.il2cpp_class_from_il2cpp_type || !api.il2cpp_class_get_name ||
+        !api.il2cpp_class_get_namespace ||
         !api.il2cpp_runtime_invoke || !api.il2cpp_class_get_type ||
         !api.il2cpp_type_get_object || !api.il2cpp_class_get_parent ||
-        !api.il2cpp_class_get_name || !api.il2cpp_class_get_namespace ||
         !api.il2cpp_class_get_image || !api.il2cpp_class_from_name ||
         !api.il2cpp_object_get_class)
         return nullptr;
@@ -592,8 +595,30 @@ static Il2CppObject *CreateGlobalRange(Il2CppObject *sourceRange)
 
     MethodInfo *getGameObject = api.il2cpp_class_get_method_from_name(
         componentClass, "get_gameObject", 0);
-    MethodInfo *addComponent = api.il2cpp_class_get_method_from_name(
-        gameObjectClass, "AddComponent", 1);
+    MethodInfo *addComponent = nullptr;
+    void *iterator = nullptr;
+    MethodInfo *candidate = nullptr;
+    while ((candidate = api.il2cpp_class_get_methods(gameObjectClass, &iterator)))
+    {
+        const char *name = api.il2cpp_method_get_name(candidate);
+        if (!name || strcmp(name, "AddComponent") != 0 ||
+            api.il2cpp_method_get_param_count(candidate) != 1)
+            continue;
+
+        Il2CppClass *parameterClass = api.il2cpp_class_from_il2cpp_type(
+            api.il2cpp_method_get_param(candidate, 0));
+        const char *parameterName = parameterClass
+            ? api.il2cpp_class_get_name(parameterClass) : nullptr;
+        const char *parameterNamespace = parameterClass
+            ? api.il2cpp_class_get_namespace(parameterClass) : nullptr;
+        if (parameterName && parameterNamespace &&
+            strcmp(parameterName, "Type") == 0 &&
+            strcmp(parameterNamespace, "System") == 0)
+        {
+            addComponent = candidate;
+            break;
+        }
+    }
     if (!getGameObject || !addComponent)
         return nullptr;
 
@@ -609,6 +634,7 @@ static Il2CppObject *CreateGlobalRange(Il2CppObject *sourceRange)
         return nullptr;
 
     void *addArgs[] = { typeObject };
+    exception = nullptr;
     Il2CppObject *globalRange = api.il2cpp_runtime_invoke(
         addComponent, gameObject, addArgs, &exception);
     if (exception || !globalRange)
@@ -620,6 +646,7 @@ static Il2CppObject *CreateGlobalRange(Il2CppObject *sourceRange)
     {
         unsigned char options[0x28] = {};
         void *resetArgs[] = { options, nullptr };
+        exception = nullptr;
         api.il2cpp_runtime_invoke(reset, globalRange, resetArgs, &exception);
         if (exception)
             return nullptr;
