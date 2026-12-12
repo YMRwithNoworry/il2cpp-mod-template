@@ -106,8 +106,6 @@ namespace
         Il2CppObject *self, FixedPoint deltaTime, const MethodInfo *method);
     typedef Il2CppObject *(*WaitForPostDelayFn)(
         Il2CppObject *self, Il2CppObject *wave, const MethodInfo *method);
-    typedef void (*SetFixedPointFn)(
-        Il2CppObject *self, FixedPoint value, const MethodInfo *method);
     typedef FixedPoint (*CalculateDamageNoEventFn)(
         Il2CppObject *target, Il2CppObject *source, DamageAttackInfo atkInfo, const MethodInfo *method);
     typedef bool (*IsInHitRangeFn)(
@@ -157,8 +155,6 @@ namespace
     void *volatile g_originalWaitForPostDelay = nullptr;
     volatile LONG g_waveDelayHookInstalled = 0;
     volatile LONG g_skipWaveDelayEnabled = 0;
-    void *volatile g_originalGetHp = nullptr;
-    void *volatile g_originalSetHp = nullptr;
     void *volatile g_originalGetMaxHp = nullptr;
     void *volatile g_originalGetInitHp = nullptr;
     volatile LONG g_hpMultiplier = 1;
@@ -753,46 +749,6 @@ static FixedPoint HookGetAttackTime(Il2CppObject *self, const MethodInfo *method
     return interval;
 }
 
-static FixedPoint HookGetHp(Il2CppObject *self, const MethodInfo *method)
-{
-    GetFixedPointFn original = (GetFixedPointFn)InterlockedCompareExchangePointer(
-        &g_originalGetHp, nullptr, nullptr);
-    while (!original)
-    {
-        SwitchToThread();
-        original = (GetFixedPointFn)InterlockedCompareExchangePointer(
-            &g_originalGetHp, nullptr, nullptr);
-    }
-
-    FixedPoint hp = original(self, method);
-    if (!IsCharacterEntity(self))
-        return hp;
-
-    LONG multiplier = InterlockedCompareExchange(&g_hpMultiplier, 0, 0);
-    return ScaleFixedPoint(hp, multiplier);
-}
-
-static void HookSetHp(
-    Il2CppObject *self, FixedPoint hp, const MethodInfo *method)
-{
-    SetFixedPointFn original = (SetFixedPointFn)InterlockedCompareExchangePointer(
-        &g_originalSetHp, nullptr, nullptr);
-    while (!original)
-    {
-        SwitchToThread();
-        original = (SetFixedPointFn)InterlockedCompareExchangePointer(
-            &g_originalSetHp, nullptr, nullptr);
-    }
-
-    if (IsCharacterEntity(self))
-    {
-        LONG multiplier = InterlockedCompareExchange(&g_hpMultiplier, 0, 0);
-        if (multiplier > 1)
-            hp.serializedValue /= multiplier;
-    }
-    original(self, hp, method);
-}
-
 static FixedPoint HookGetMaxHp(Il2CppObject *self, const MethodInfo *method)
 {
     GetFixedPointFn original = (GetFixedPointFn)InterlockedCompareExchangePointer(
@@ -1168,26 +1124,18 @@ void Mod_OnReady()
             Log("[attack-speed] Entity.get_attackTime 挂钩失败");
         }
 
-        void *getHpOriginal = ih::HookMethod(
-            "Torappu.Battle.Entity", "get_hp", 0, (void *)HookGetHp);
-        void *setHpOriginal = ih::HookMethod(
-            "Torappu.Battle.Entity", "set_hp", 1, (void *)HookSetHp);
         void *getMaxHpOriginal = ih::HookMethod(
             "Torappu.Battle.Entity", "get_maxHp", 0, (void *)HookGetMaxHp);
         void *getInitHpOriginal = ih::HookMethod(
             "Torappu.Battle.Unit", "get_initHp", 0, (void *)HookGetInitHp);
-        if (getHpOriginal)
-            InterlockedExchangePointer(&g_originalGetHp, getHpOriginal);
-        if (setHpOriginal)
-            InterlockedExchangePointer(&g_originalSetHp, setHpOriginal);
         if (getMaxHpOriginal)
             InterlockedExchangePointer(&g_originalGetMaxHp, getMaxHpOriginal);
         if (getInitHpOriginal)
             InterlockedExchangePointer(&g_originalGetInitHp, getInitHpOriginal);
-        if (getHpOriginal && setHpOriginal && getMaxHpOriginal && getInitHpOriginal)
+        if (getMaxHpOriginal && getInitHpOriginal)
         {
             InterlockedExchange(&g_hpHooksInstalled, 1);
-            Log("[hp] 已挂钩 Entity HP 与 Unit.initHp，仅影响 Character 子类");
+            Log("[hp] 已挂钩 Entity.get_maxHp 与 Unit.get_initHp，仅影响 Character 子类");
         }
         else
         {
