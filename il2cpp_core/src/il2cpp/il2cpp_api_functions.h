@@ -32,6 +32,7 @@ DO_API(Il2CppClass*, il2cpp_class_from_name, (Il2CppImage * image, const char* n
 DO_API(Il2CppClass*, il2cpp_class_from_type, (Il2CppType * type));
 DO_API(Il2CppClass*, il2cpp_class_from_il2cpp_type, (Il2CppType * type));
 DO_API(Il2CppClass*, il2cpp_class_get_parent, (Il2CppClass * klass));
+DO_API(Il2CppClass*, il2cpp_class_get_nested_types, (Il2CppClass * klass, void **iter));
 DO_API(const char*, il2cpp_class_get_name, (Il2CppClass * klass));
 DO_API(char*, il2cpp_class_get_namespace, (Il2CppClass * klass));
 DO_API(Il2CppImage*, il2cpp_class_get_image, (Il2CppClass * klass));

@@ -102,6 +102,8 @@ namespace
 
     typedef FixedPoint (*GetAttackTimeFn)(Il2CppObject *self, const MethodInfo *method);
     typedef FixedPoint (*GetFixedPointFn)(Il2CppObject *self, const MethodInfo *method);
+    typedef void (*CardOnTickFn)(
+        Il2CppObject *self, FixedPoint deltaTime, const MethodInfo *method);
     typedef void (*SetFixedPointFn)(
         Il2CppObject *self, FixedPoint value, const MethodInfo *method);
     typedef FixedPoint (*CalculateDamageNoEventFn)(
@@ -143,6 +145,13 @@ namespace
     void *volatile g_originalGetAttackTime = nullptr;
     volatile LONG g_attackSpeedPercent = 100;
     volatile LONG g_attackTimeHookInstalled = 0;
+    Il2CppClass *g_deckCardClass = nullptr;
+    Il2CppClass *g_characterCardClass = nullptr;
+    FieldInfo *g_cardRespawnTimerField = nullptr;
+    FieldInfo *g_timerRemainingTimeField = nullptr;
+    void *volatile g_originalCardOnTick = nullptr;
+    volatile LONG g_deployCooldownHookInstalled = 0;
+    volatile LONG g_instantDeployEnabled = 0;
     void *volatile g_originalGetHp = nullptr;
     void *volatile g_originalSetHp = nullptr;
     void *volatile g_originalGetMaxHp = nullptr;
@@ -182,6 +191,89 @@ namespace
     volatile LONG g_fullMapDamageLastEnumerated = 0;
     volatile LONG g_fullMapDamageLastModifiersApplied = 0;
     volatile LONG g_fullMapDamageLastKilled = 0;
+}
+
+static Il2CppClass *FindNestedClass(Il2CppClass *parent, const char *name)
+{
+    Il2CppApi &api = ir::Api();
+    if (!parent || !name || !api.il2cpp_class_get_nested_types ||
+        !api.il2cpp_class_get_name)
+        return nullptr;
+
+    void *iter = nullptr;
+    Il2CppClass *nested = nullptr;
+    while ((nested = api.il2cpp_class_get_nested_types(parent, &iter)) != nullptr)
+    {
+        const char *nestedName = api.il2cpp_class_get_name(nested);
+        if (nestedName && strcmp(nestedName, name) == 0)
+            return nested;
+    }
+    return nullptr;
+}
+
+static FieldInfo *FindFieldInHierarchy(Il2CppClass *klass, const char *name)
+{
+    Il2CppApi &api = ir::Api();
+    if (!klass || !name || !api.il2cpp_class_get_field_from_name ||
+        !api.il2cpp_class_get_parent)
+        return nullptr;
+
+    while (klass)
+    {
+        FieldInfo *field = api.il2cpp_class_get_field_from_name(klass, name);
+        if (field)
+            return field;
+        klass = api.il2cpp_class_get_parent(klass);
+    }
+    return nullptr;
+}
+
+static void HookCardOnTick(
+    Il2CppObject *self, FixedPoint deltaTime, const MethodInfo *method)
+{
+    CardOnTickFn original =
+        (CardOnTickFn)InterlockedCompareExchangePointer(
+            &g_originalCardOnTick, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (CardOnTickFn)InterlockedCompareExchangePointer(
+            &g_originalCardOnTick, nullptr, nullptr);
+    }
+
+    original(self, deltaTime, method);
+
+    if (self && InterlockedCompareExchange(&g_instantDeployEnabled, 0, 0) &&
+        g_characterCardClass && g_cardRespawnTimerField &&
+        g_timerRemainingTimeField)
+    {
+        Il2CppApi &api = ir::Api();
+        Il2CppClass *cardClass = api.il2cpp_object_get_class
+            ? api.il2cpp_object_get_class(self) : nullptr;
+        bool isCharacterCard = false;
+        while (cardClass && api.il2cpp_class_get_parent)
+        {
+            if (cardClass == g_characterCardClass)
+            {
+                isCharacterCard = true;
+                break;
+            }
+            cardClass = api.il2cpp_class_get_parent(cardClass);
+        }
+
+        if (isCharacterCard && api.il2cpp_field_get_value &&
+            api.il2cpp_field_set_value)
+        {
+            Il2CppObject *timer = nullptr;
+            api.il2cpp_field_get_value(self, g_cardRespawnTimerField, &timer);
+            if (timer)
+            {
+                FixedPoint zero = {};
+                api.il2cpp_field_set_value(timer, g_timerRemainingTimeField, &zero);
+            }
+        }
+    }
+
 }
 
 namespace
@@ -897,6 +989,42 @@ void Mod_OnReady()
     Il2CppImage *img = ir::Image(MOD_MAIN_IMAGE);
     Log("[user] 主程序集镜像 %s = %p", MOD_MAIN_IMAGE, (void *)img);
 
+    Il2CppApi &api = ir::Api();
+    Il2CppClass *deckClass = ir::ClassFromNS(img, "Torappu.Battle", "Deck");
+    g_deckCardClass = FindNestedClass(deckClass, "Card");
+    g_characterCardClass = FindNestedClass(g_deckCardClass, "CharacterCard");
+    g_cardRespawnTimerField = FindFieldInHierarchy(g_deckCardClass, "m_respawnTimer");
+    Il2CppClass *periodicTimerClass = ir::ClassFromNS(img, "Torappu", "PeriodicTimer");
+    g_timerRemainingTimeField = FindFieldInHierarchy(
+        periodicTimerClass, "m_remainingTime");
+
+    MethodInfo *cardOnTickMethod =
+        g_deckCardClass && api.il2cpp_class_get_method_from_name
+        ? api.il2cpp_class_get_method_from_name(
+            g_deckCardClass, "OnTick", 1)
+        : nullptr;
+    void *cardOnTickPointer = cardOnTickMethod
+        ? ((MethodInfoHeader *)cardOnTickMethod)->methodPointer
+        : nullptr;
+    bool deployCooldownReady = g_characterCardClass &&
+        g_cardRespawnTimerField && g_timerRemainingTimeField &&
+        api.il2cpp_object_get_class && api.il2cpp_field_get_value &&
+        api.il2cpp_field_set_value;
+    void *cardOnTickOriginal = cardOnTickPointer && deployCooldownReady
+        ? ih::Detour(cardOnTickPointer, (void *)HookCardOnTick)
+        : nullptr;
+    if (cardOnTickOriginal)
+    {
+        InterlockedExchangePointer(
+            &g_originalCardOnTick, cardOnTickOriginal);
+        InterlockedExchange(&g_deployCooldownHookInstalled, 1);
+        Log("[deploy-cooldown] 已挂钩 Deck.Card.OnTick，仅将干员卡再部署计时器清零");
+    }
+    else
+    {
+        Log("[deploy-cooldown] 初始化失败，干员卡计时器或冷却接口不可用");
+    }
+
     g_characterClass = ir::ClassFromNS(img, "Torappu.Battle", "Character");
     g_enemyClass = ir::ClassFromNS(img, "Torappu.Battle", "Enemy");
     g_entityClass = ir::ClassFromNS(img, "Torappu.Battle", "Entity");
@@ -1178,6 +1306,27 @@ void Mod_OnGameThread()
 // 渲染线程，在面板 TabBar 里追加你自己的 tab
 void Mod_DrawPanelTabs()
 {
+    if (ImGui::BeginTabItem("部署冷却"))
+    {
+        LONG installed = InterlockedCompareExchange(
+            &g_deployCooldownHookInstalled, 0, 0);
+        bool enabled = InterlockedCompareExchange(
+            &g_instantDeployEnabled, 0, 0) != 0;
+
+        ImGui::TextDisabled("启用后将干员卡的再部署计时器立即清零");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::Checkbox("干员部署冷却归零", &enabled))
+            InterlockedExchange(&g_instantDeployEnabled, enabled ? 1 : 0);
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
+                               "部署冷却接口未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
     if (ImGui::BeginTabItem("全图伤害"))
     {
         bool enabled =

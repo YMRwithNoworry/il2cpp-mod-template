@@ -26,7 +26,8 @@ struct Il2CppApi
 //  做法：这里记录成员总数；il2cpp_api.cpp（唯一填充 g_api 的 TU）在编译期
 //  用另一个常量交叉验证。改列表而漏编时，两处数字不一致 -> 编译直接失败。
 // ============================================================================
-#define IL2CPP_API_MEMBER_COUNT_2026_10_10  109  // <-- 增删 DO_API 后同步改这里
+#define IL2CPP_API_MEMBER_COUNT_2026_10_10  110  // <-- 增删 DO_API 后同步改这里
+// 2026-12-12: +1 = 枚举 Deck 的嵌套卡牌类型，用于部署冷却钩子
 // 2026-11-01: +3 = 运行时 dumper 所需（field/method flags + declaring type）
 // 2026-10-12: +1 = il2cpp_class_get_methods（枚举类方法，用于挑出非泛型重载）
 // 2026-11-01: +23 = 对象查找器 / 方法调用器所需（详见 api_functions.h 的分组注释）：
