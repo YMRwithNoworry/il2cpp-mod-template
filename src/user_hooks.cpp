@@ -992,7 +992,7 @@ void Mod_OnReady()
     Il2CppApi &api = ir::Api();
     Il2CppClass *deckClass = ir::ClassFromNS(img, "Torappu.Battle", "Deck");
     g_deckCardClass = FindNestedClass(deckClass, "Card");
-    g_characterCardClass = FindNestedClass(g_deckCardClass, "CharacterCard");
+    g_characterCardClass = FindNestedClass(deckClass, "CharacterCard");
     g_cardRespawnTimerField = FindFieldInHierarchy(g_deckCardClass, "m_respawnTimer");
     Il2CppClass *periodicTimerClass = ir::ClassFromNS(img, "Torappu", "PeriodicTimer");
     g_timerRemainingTimeField = FindFieldInHierarchy(
