@@ -123,6 +123,13 @@ namespace
         Il2CppObject *actionBlockTimer, const MethodInfo *method);
     typedef int (*SetBattleCostFn)(
         Il2CppObject *self, int value, int side, const MethodInfo *method);
+    typedef int (*GetLifePointFn)(
+        Il2CppObject *self, int side, const MethodInfo *method);
+    typedef int (*GetMaxLifePointFn)(
+        Il2CppObject *self, const MethodInfo *method);
+    typedef void (*SetLifePointFn)(
+        Il2CppObject *self, int value, int side, bool force,
+        const MethodInfo *method);
     typedef FixedPoint (*CalculateDamageNoEventFn)(
         Il2CppObject *target, Il2CppObject *source, DamageAttackInfo atkInfo, const MethodInfo *method);
     typedef bool (*IsInHitRangeFn)(
@@ -211,6 +218,12 @@ namespace
     FieldInfo *g_costManagerControllerField = nullptr;
     MethodInfo *g_battleControllerPlayerSideGetter = nullptr;
     MethodInfo *g_costManagerGetMaxCost = nullptr;
+    FieldInfo *g_battleControllerPlayerSideField = nullptr;
+    void *volatile g_originalGetLifePoint = nullptr;
+    void *volatile g_originalGetMaxLifePoint = nullptr;
+    void *volatile g_originalSetLifePoint = nullptr;
+    volatile LONG g_objectiveLifeEnabled = 0;
+    volatile LONG g_objectiveLifeHooksInstalled = 0;
     void *volatile g_originalGetMaxHp = nullptr;
     void *volatile g_originalGetInitHp = nullptr;
     volatile LONG g_hpMultiplier = 1;
@@ -635,6 +648,77 @@ static int HookSetBattleCost(
 
     value = *(int *)maxCostData;
     return original(self, value, side, method);
+}
+
+static bool IsBattleControllerPlayerSide(Il2CppObject *self, int side)
+{
+    if (!self || !g_battleControllerPlayerSideField ||
+        !ir::Api().il2cpp_field_get_value)
+        return false;
+
+    int playerSide = 0;
+    ir::Api().il2cpp_field_get_value(
+        self, g_battleControllerPlayerSideField, &playerSide);
+    return playerSide == side;
+}
+
+static int HookGetLifePoint(
+    Il2CppObject *self, int side, const MethodInfo *method)
+{
+    GetLifePointFn original = (GetLifePointFn)InterlockedCompareExchangePointer(
+        &g_originalGetLifePoint, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (GetLifePointFn)InterlockedCompareExchangePointer(
+            &g_originalGetLifePoint, nullptr, nullptr);
+    }
+
+    if (InterlockedCompareExchange(&g_objectiveLifeEnabled, 0, 0) &&
+        IsBattleControllerPlayerSide(self, side))
+        return 999;
+
+    return original(self, side, method);
+}
+
+static int HookGetMaxLifePoint(
+    Il2CppObject *self, const MethodInfo *method)
+{
+    GetMaxLifePointFn original = (GetMaxLifePointFn)
+        InterlockedCompareExchangePointer(
+            &g_originalGetMaxLifePoint, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (GetMaxLifePointFn)InterlockedCompareExchangePointer(
+            &g_originalGetMaxLifePoint, nullptr, nullptr);
+    }
+
+    if (InterlockedCompareExchange(&g_objectiveLifeEnabled, 0, 0))
+        return 999;
+    return original(self, method);
+}
+
+static void HookSetLifePoint(
+    Il2CppObject *self, int value, int side, bool force,
+    const MethodInfo *method)
+{
+    SetLifePointFn original = (SetLifePointFn)InterlockedCompareExchangePointer(
+        &g_originalSetLifePoint, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (SetLifePointFn)InterlockedCompareExchangePointer(
+            &g_originalSetLifePoint, nullptr, nullptr);
+    }
+
+    if (InterlockedCompareExchange(&g_objectiveLifeEnabled, 0, 0) &&
+        IsBattleControllerPlayerSide(self, side))
+    {
+        value = 999;
+        force = true;
+    }
+    original(self, value, side, force, method);
 }
 
 namespace
@@ -1696,6 +1780,49 @@ void Mod_OnReady()
         img, "Torappu.Battle", "BattleCostManager");
     g_battleControllerClass = ir::ClassFromNS(
         img, "Torappu.Battle", "BattleController");
+    if (g_battleControllerClass && api.il2cpp_class_get_method_from_name)
+    {
+        g_battleControllerPlayerSideField = FindFieldInHierarchy(
+            g_battleControllerClass, "<playerSide>k__BackingField");
+    }
+
+    const bool objectiveLifeReady =
+        g_battleControllerPlayerSideField &&
+        api.il2cpp_field_get_value;
+    void *getLifePointOriginal = objectiveLifeReady
+        ? ih::HookMethod(
+              "Torappu.Battle.BattleController", "GetLifePoint", 1,
+              (void *)HookGetLifePoint)
+        : nullptr;
+    void *getMaxLifePointOriginal = objectiveLifeReady
+        ? ih::HookMethod(
+              "Torappu.Battle.BattleController", "get_maxLifePoint", 0,
+              (void *)HookGetMaxLifePoint)
+        : nullptr;
+    void *setLifePointOriginal = objectiveLifeReady
+        ? ih::HookMethod(
+              "Torappu.Battle.BattleController", "SetLifePoint", 3,
+              (void *)HookSetLifePoint)
+        : nullptr;
+    if (getLifePointOriginal)
+        InterlockedExchangePointer(
+            &g_originalGetLifePoint, getLifePointOriginal);
+    if (getMaxLifePointOriginal)
+        InterlockedExchangePointer(
+            &g_originalGetMaxLifePoint, getMaxLifePointOriginal);
+    if (setLifePointOriginal)
+        InterlockedExchangePointer(
+            &g_originalSetLifePoint, setLifePointOriginal);
+
+    const bool objectiveLifeHooksReady = getLifePointOriginal &&
+        getMaxLifePointOriginal && setLifePointOriginal;
+    InterlockedExchange(
+        &g_objectiveLifeHooksInstalled, objectiveLifeHooksReady ? 1 : 0);
+    if (objectiveLifeHooksReady)
+        Log("[objective-life] 已挂钩 BattleController 目标生命值接口");
+    else
+        Log("[objective-life] 初始化失败，关卡目标生命值接口未就绪");
+
     if (g_battleCostManagerClass && g_battleControllerClass &&
         api.il2cpp_class_get_method_from_name)
     {
@@ -2062,6 +2189,27 @@ void Mod_DrawPanelTabs()
         else
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
                                "部署费用接口未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("目标生命"))
+    {
+        LONG installed = InterlockedCompareExchange(
+            &g_objectiveLifeHooksInstalled, 0, 0);
+        bool enabled = InterlockedCompareExchange(
+            &g_objectiveLifeEnabled, 0, 0) != 0;
+
+        ImGui::TextDisabled("开启后将当前玩家阵营的关卡目标生命值保持为 999");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::Checkbox("目标生命值设为 999", &enabled))
+            InterlockedExchange(&g_objectiveLifeEnabled, enabled ? 1 : 0);
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
+                               "目标生命值接口未就绪，查看日志");
         ImGui::EndTabItem();
     }
 
