@@ -102,6 +102,10 @@ namespace
 
     typedef FixedPoint (*GetAttackTimeFn)(Il2CppObject *self, const MethodInfo *method);
     typedef FixedPoint (*GetFixedPointFn)(Il2CppObject *self, const MethodInfo *method);
+    typedef bool (*GetBoolFn)(Il2CppObject *self, const MethodInfo *method);
+    typedef bool (*SetSpInternalFn)(
+        Il2CppObject *self, FixedPoint value, bool force,
+        const MethodInfo *method);
     typedef void (*CardOnTickFn)(
         Il2CppObject *self, FixedPoint deltaTime, const MethodInfo *method);
     typedef Il2CppObject *(*WaitForPostDelayFn)(
@@ -158,6 +162,15 @@ namespace
     void *volatile g_originalGetAttackTime = nullptr;
     volatile LONG g_attackSpeedPercent = 100;
     volatile LONG g_attackTimeHookInstalled = 0;
+    void *volatile g_originalGetSp = nullptr;
+    void *volatile g_originalGetSpRatio = nullptr;
+    void *volatile g_originalSetSpInternal = nullptr;
+    void *volatile g_originalSpControllerIsFull = nullptr;
+    volatile LONG g_skillFullEnabled = 0;
+    volatile LONG g_skillFullHookInstalled = 0;
+    Il2CppClass *g_spControllerClass = nullptr;
+    FieldInfo *g_entityMaxSpField = nullptr;
+    FieldInfo *g_spControllerOwnerField = nullptr;
     Il2CppClass *g_deckCardClass = nullptr;
     Il2CppClass *g_characterCardClass = nullptr;
     FieldInfo *g_cardRespawnTimerField = nullptr;
@@ -270,6 +283,22 @@ static FieldInfo *FindFieldInHierarchy(Il2CppClass *klass, const char *name)
         klass = api.il2cpp_class_get_parent(klass);
     }
     return nullptr;
+}
+
+static void *HookClassMethod(
+    Il2CppClass *klass, const char *name, int argsCount, void *detour)
+{
+    Il2CppApi &api = ir::Api();
+    if (!klass || !name || !detour || !api.il2cpp_class_get_method_from_name)
+        return nullptr;
+
+    MethodInfo *method = api.il2cpp_class_get_method_from_name(
+        klass, name, argsCount);
+    if (!method)
+        return nullptr;
+
+    void *target = ((MethodInfoHeader *)method)->methodPointer;
+    return target ? ih::Detour(target, detour) : nullptr;
 }
 
 static void HookCardOnTick(
@@ -799,6 +828,116 @@ static bool IsCharacterEntity(Il2CppObject *self)
         klass = api.il2cpp_class_get_parent(klass);
     }
     return false;
+}
+
+static FixedPoint FixedPointFromInt(int value)
+{
+    FixedPoint result = {};
+    result.serializedValue = (int64_t)value * (1LL << 32);
+    return result;
+}
+
+static bool ReadEntityMaxSp(Il2CppObject *self, FixedPoint *outValue)
+{
+    if (!self || !outValue || !g_entityMaxSpField ||
+        !ir::Api().il2cpp_field_get_value)
+        return false;
+
+    int maxSp = 0;
+    ir::Api().il2cpp_field_get_value(self, g_entityMaxSpField, &maxSp);
+    if (maxSp <= 0)
+        return false;
+
+    *outValue = FixedPointFromInt(maxSp);
+    return true;
+}
+
+static bool IsSkillFullTarget(Il2CppObject *self)
+{
+    return InterlockedCompareExchange(&g_skillFullEnabled, 0, 0) != 0 &&
+        IsCharacterEntity(self);
+}
+
+static bool IsCharacterSpController(Il2CppObject *self)
+{
+    if (!self || !g_spControllerOwnerField ||
+        !ir::Api().il2cpp_field_get_value)
+        return false;
+
+    Il2CppObject *owner = nullptr;
+    ir::Api().il2cpp_field_get_value(self, g_spControllerOwnerField, &owner);
+    return IsCharacterEntity(owner);
+}
+
+static FixedPoint HookGetSp(Il2CppObject *self, const MethodInfo *method)
+{
+    GetFixedPointFn original = (GetFixedPointFn)InterlockedCompareExchangePointer(
+        &g_originalGetSp, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (GetFixedPointFn)InterlockedCompareExchangePointer(
+            &g_originalGetSp, nullptr, nullptr);
+    }
+
+    FixedPoint sp = original(self, method);
+    FixedPoint maxSp = {};
+    if (IsSkillFullTarget(self) && ReadEntityMaxSp(self, &maxSp))
+        return maxSp;
+    return sp;
+}
+
+static FixedPoint HookGetSpRatio(Il2CppObject *self, const MethodInfo *method)
+{
+    GetFixedPointFn original = (GetFixedPointFn)InterlockedCompareExchangePointer(
+        &g_originalGetSpRatio, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (GetFixedPointFn)InterlockedCompareExchangePointer(
+            &g_originalGetSpRatio, nullptr, nullptr);
+    }
+
+    FixedPoint ratio = original(self, method);
+    if (IsSkillFullTarget(self))
+        return FixedPointFromInt(1);
+    return ratio;
+}
+
+static bool HookSetSpInternal(
+    Il2CppObject *self, FixedPoint value, bool force, const MethodInfo *method)
+{
+    SetSpInternalFn original = (SetSpInternalFn)InterlockedCompareExchangePointer(
+        &g_originalSetSpInternal, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (SetSpInternalFn)InterlockedCompareExchangePointer(
+            &g_originalSetSpInternal, nullptr, nullptr);
+    }
+
+    FixedPoint maxSp = {};
+    if (IsSkillFullTarget(self) && ReadEntityMaxSp(self, &maxSp))
+        value = maxSp;
+    return original(self, value, force, method);
+}
+
+static bool HookSpControllerIsFull(
+    Il2CppObject *self, const MethodInfo *method)
+{
+    GetBoolFn original = (GetBoolFn)InterlockedCompareExchangePointer(
+        &g_originalSpControllerIsFull, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (GetBoolFn)InterlockedCompareExchangePointer(
+            &g_originalSpControllerIsFull, nullptr, nullptr);
+    }
+
+    if (InterlockedCompareExchange(&g_skillFullEnabled, 0, 0) &&
+        IsCharacterSpController(self))
+        return true;
+    return original(self, method);
 }
 
 static bool IsBasicAttackSelector(Il2CppObject *selector)
@@ -1510,6 +1649,49 @@ void Mod_OnReady()
     g_enemyClass = ir::ClassFromNS(img, "Torappu.Battle", "Enemy");
     g_entityClass = ir::ClassFromNS(img, "Torappu.Battle", "Entity");
     g_modifierClass = ir::ClassFromNS(img, "Torappu.Battle", "Modifier");
+    g_entityMaxSpField = FindFieldInHierarchy(
+        g_entityClass, "<maxSp>k__BackingField");
+    g_spControllerClass = FindNestedClass(g_entityClass, "SpController");
+    g_spControllerOwnerField = FindFieldInHierarchy(
+        g_spControllerClass, "m_owner");
+
+    void *getSpOriginal = g_entityClass
+        ? ih::HookMethod(
+              "Torappu.Battle.Entity", "get_sp", 0, (void *)HookGetSp)
+        : nullptr;
+    void *getSpRatioOriginal = g_entityClass
+        ? ih::HookMethod(
+              "Torappu.Battle.Entity", "get_spRatio", 0,
+              (void *)HookGetSpRatio)
+        : nullptr;
+    void *setSpOriginal = g_entityClass
+        ? ih::HookMethod(
+              "Torappu.Battle.Entity", "SetSpInternal", 2,
+              (void *)HookSetSpInternal)
+        : nullptr;
+    void *spControllerFullOriginal = HookClassMethod(
+        g_spControllerClass, "get_isFull", 0,
+        (void *)HookSpControllerIsFull);
+    if (getSpOriginal)
+        InterlockedExchangePointer(&g_originalGetSp, getSpOriginal);
+    if (getSpRatioOriginal)
+        InterlockedExchangePointer(&g_originalGetSpRatio, getSpRatioOriginal);
+    if (setSpOriginal)
+        InterlockedExchangePointer(&g_originalSetSpInternal, setSpOriginal);
+    if (spControllerFullOriginal)
+        InterlockedExchangePointer(
+            &g_originalSpControllerIsFull, spControllerFullOriginal);
+
+    const bool skillFullReady =
+        getSpOriginal && getSpRatioOriginal && setSpOriginal &&
+        spControllerFullOriginal && g_entityMaxSpField &&
+        g_spControllerOwnerField && api.il2cpp_field_get_value;
+    InterlockedExchange(&g_skillFullHookInstalled, skillFullReady ? 1 : 0);
+    if (skillFullReady)
+        Log("[skill-full] 已挂钩 Entity 技力读取、写入和 SpController.isFull");
+    else
+        Log("[skill-full] 初始化失败，技能满技力接口未完整就绪");
+
     g_battleCostManagerClass = ir::ClassFromNS(
         img, "Torappu.Battle", "BattleCostManager");
     g_battleControllerClass = ir::ClassFromNS(
@@ -1912,7 +2094,7 @@ void Mod_DrawPanelTabs()
 
         ImGui::TextDisabled("仅影响干员，不影响敌方单位");
         ImGui::BeginDisabled(installed == 0);
-        if (ImGui::SliderFloat("倍率", &multiplier, 0.25f, 5.0f, "x%.2f"))
+        if (ImGui::SliderFloat("倍率", &multiplier, 0.25f, 20.0f, "x%.2f"))
         {
             LONG newPercent = (LONG)(multiplier * 100.0f + 0.5f);
             InterlockedExchange(&g_attackSpeedPercent, newPercent);
@@ -1923,6 +2105,27 @@ void Mod_DrawPanelTabs()
             ImGui::Text("当前倍率：x%.2f", multiplier);
         else
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "攻速钩子未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("技能技力"))
+    {
+        LONG installed = InterlockedCompareExchange(
+            &g_skillFullHookInstalled, 0, 0);
+        bool enabled = InterlockedCompareExchange(
+            &g_skillFullEnabled, 0, 0) != 0;
+
+        ImGui::TextDisabled("开启后所有干员的技能会保持满技力，随时可以释放");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::Checkbox("干员技能保持满技力", &enabled))
+            InterlockedExchange(&g_skillFullEnabled, enabled ? 1 : 0);
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
+                               "技能技力接口未就绪，查看日志");
         ImGui::EndTabItem();
     }
 
