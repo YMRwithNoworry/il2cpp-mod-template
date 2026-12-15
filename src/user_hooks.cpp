@@ -1933,7 +1933,7 @@ void Mod_DrawPanelTabs()
 
         ImGui::TextDisabled("仅增强干员造成的伤害，不影响敌方单位");
         ImGui::BeginDisabled(installed == 0);
-        if (ImGui::SliderInt("倍率", &multiplier, 1, 1000, "x%d"))
+        if (ImGui::SliderInt("倍率", &multiplier, 1, 100000, "x%d"))
             InterlockedExchange(&g_damageMultiplier, (LONG)multiplier);
         ImGui::EndDisabled();
 
