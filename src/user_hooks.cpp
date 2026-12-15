@@ -106,6 +106,17 @@ namespace
         Il2CppObject *self, FixedPoint deltaTime, const MethodInfo *method);
     typedef Il2CppObject *(*WaitForPostDelayFn)(
         Il2CppObject *self, Il2CppObject *wave, const MethodInfo *method);
+    typedef Il2CppObject *(*DealWaveFn)(
+        Il2CppObject *self, Il2CppObject *wave, Il2CppObject *nextWave,
+        const MethodInfo *method);
+    typedef Il2CppObject *(*DealFragmentFn)(
+        Il2CppObject *self, Il2CppObject *fragment, const MethodInfo *method);
+    typedef Il2CppObject *(*DealBranchPhaseFn)(
+        Il2CppObject *scheduler, Il2CppObject *phase,
+        Il2CppObject *handler, Il2CppObject *enemyMap,
+        Il2CppObject *actionExecutors, Il2CppObject *actionValidator,
+        Il2CppObject *branchId, bool blockGameFinish,
+        Il2CppObject *actionBlockTimer, const MethodInfo *method);
     typedef int (*SetBattleCostFn)(
         Il2CppObject *self, int value, int side, const MethodInfo *method);
     typedef FixedPoint (*CalculateDamageNoEventFn)(
@@ -157,6 +168,28 @@ namespace
     void *volatile g_originalWaitForPostDelay = nullptr;
     volatile LONG g_waveDelayHookInstalled = 0;
     volatile LONG g_skipWaveDelayEnabled = 0;
+    void *volatile g_originalDealWave = nullptr;
+    void *volatile g_originalDealFragment = nullptr;
+    void *volatile g_originalDealBranchPhase = nullptr;
+    volatile LONG g_spawnTimingHooksInstalled = 0;
+    Il2CppClass *g_actionDataClass = nullptr;
+    Il2CppClass *g_fragmentDataClass = nullptr;
+    Il2CppClass *g_waveDataClass = nullptr;
+    Il2CppClass *g_branchPhaseDataClass = nullptr;
+    MethodInfo *g_actionDataDuplicateMethod = nullptr;
+    MethodInfo *g_fragmentDataDuplicateMethod = nullptr;
+    MethodInfo *g_waveDataDuplicateMethod = nullptr;
+    MethodInfo *g_branchPhaseDataDuplicateMethod = nullptr;
+    FieldInfo *g_actionTypeField = nullptr;
+    FieldInfo *g_actionPreDelayField = nullptr;
+    FieldInfo *g_actionIntervalField = nullptr;
+    FieldInfo *g_fragmentPreDelayField = nullptr;
+    FieldInfo *g_fragmentActionsField = nullptr;
+    FieldInfo *g_wavePreDelayField = nullptr;
+    FieldInfo *g_wavePostDelayField = nullptr;
+    FieldInfo *g_waveFragmentsField = nullptr;
+    FieldInfo *g_branchPhasePreDelayField = nullptr;
+    FieldInfo *g_branchPhaseActionsField = nullptr;
     void *volatile g_originalSetBattleCost = nullptr;
     volatile LONG g_maxDeployCostEnabled = 0;
     volatile LONG g_maxDeployCostHookInstalled = 0;
@@ -303,6 +336,226 @@ static Il2CppObject *HookWaitForPostDelay(
     if (InterlockedCompareExchange(&g_skipWaveDelayEnabled, 0, 0))
         return nullptr;
     return original(self, wave, method);
+}
+
+static Il2CppObject *DuplicateManagedObject(
+    Il2CppObject *source, MethodInfo *duplicateMethod)
+{
+    Il2CppApi &api = ir::Api();
+    if (!source || !duplicateMethod || !api.il2cpp_runtime_invoke)
+        return nullptr;
+
+    Il2CppException *exception = nullptr;
+    Il2CppObject *copy = api.il2cpp_runtime_invoke(
+        duplicateMethod, source, nullptr, &exception);
+    return exception ? nullptr : copy;
+}
+
+static bool SetIteratorObjectField(
+    Il2CppObject *iterator, const char *fieldName, Il2CppObject *value)
+{
+    Il2CppApi &api = ir::Api();
+    if (!iterator || !fieldName || !value || !api.il2cpp_object_get_class ||
+        !api.il2cpp_field_set_value_object)
+        return false;
+
+    Il2CppClass *iteratorClass = api.il2cpp_object_get_class(iterator);
+    FieldInfo *field = FindFieldInHierarchy(iteratorClass, fieldName);
+    if (!field)
+        return false;
+
+    api.il2cpp_field_set_value_object(iterator, field, value);
+    return true;
+}
+
+static Il2CppObject *GetObjectFieldValue(
+    Il2CppObject *object, FieldInfo *field)
+{
+    Il2CppApi &api = ir::Api();
+    if (!object || !field || !api.il2cpp_field_get_value)
+        return nullptr;
+
+    Il2CppObject *value = nullptr;
+    api.il2cpp_field_get_value(object, field, &value);
+    return value;
+}
+
+static void ClearSpawnActionDelays(Il2CppObject *action)
+{
+    Il2CppApi &api = ir::Api();
+    if (!action || !g_actionTypeField || !g_actionPreDelayField ||
+        !g_actionIntervalField || !api.il2cpp_field_get_value ||
+        !api.il2cpp_field_set_value)
+        return;
+
+    int actionType = -1;
+    api.il2cpp_field_get_value(action, g_actionTypeField, &actionType);
+    if (actionType != 0) // LevelData.WaveData.FragmentData.ActionData.SPAWN
+        return;
+
+    float zero = 0.0f;
+    api.il2cpp_field_set_value(action, g_actionPreDelayField, &zero);
+    api.il2cpp_field_set_value(action, g_actionIntervalField, &zero);
+}
+
+static void ClearSpawnActionArray(
+    Il2CppObject *owner, FieldInfo *actionsField)
+{
+    Il2CppApi &api = ir::Api();
+    if (!owner || !actionsField || !api.il2cpp_array_length)
+        return;
+
+    Il2CppObject *array = GetObjectFieldValue(owner, actionsField);
+    if (!array)
+        return;
+
+    const uint32_t count = api.il2cpp_array_length((_Il2CppArray *)array);
+    Il2CppArray<Il2CppObject *> *actions =
+        (Il2CppArray<Il2CppObject *> *)array;
+    for (uint32_t i = 0; i < count; ++i)
+        ClearSpawnActionDelays(actions->data[i]);
+}
+
+static void ClearFragmentSpawnDelays(Il2CppObject *fragment)
+{
+    Il2CppApi &api = ir::Api();
+    if (!fragment || !g_fragmentPreDelayField || !api.il2cpp_field_set_value)
+        return;
+
+    float zero = 0.0f;
+    api.il2cpp_field_set_value(fragment, g_fragmentPreDelayField, &zero);
+    ClearSpawnActionArray(fragment, g_fragmentActionsField);
+}
+
+static void ClearWaveSpawnDelays(Il2CppObject *wave)
+{
+    Il2CppApi &api = ir::Api();
+    if (!wave || !api.il2cpp_field_set_value)
+        return;
+
+    float zero = 0.0f;
+    if (g_wavePreDelayField)
+        api.il2cpp_field_set_value(wave, g_wavePreDelayField, &zero);
+    if (g_wavePostDelayField)
+        api.il2cpp_field_set_value(wave, g_wavePostDelayField, &zero);
+    if (!g_waveFragmentsField || !api.il2cpp_array_length)
+        return;
+
+    Il2CppObject *array = GetObjectFieldValue(wave, g_waveFragmentsField);
+    if (!array)
+        return;
+
+    const uint32_t count = api.il2cpp_array_length((_Il2CppArray *)array);
+    Il2CppArray<Il2CppObject *> *fragments =
+        (Il2CppArray<Il2CppObject *> *)array;
+    for (uint32_t i = 0; i < count; ++i)
+        ClearFragmentSpawnDelays(fragments->data[i]);
+}
+
+static void ClearBranchPhaseSpawnDelays(Il2CppObject *phase)
+{
+    Il2CppApi &api = ir::Api();
+    if (!phase || !api.il2cpp_field_set_value)
+        return;
+
+    float zero = 0.0f;
+    if (g_branchPhasePreDelayField)
+        api.il2cpp_field_set_value(phase, g_branchPhasePreDelayField, &zero);
+    ClearSpawnActionArray(phase, g_branchPhaseActionsField);
+}
+
+static Il2CppObject *HookDealWave(
+    Il2CppObject *self, Il2CppObject *wave, Il2CppObject *nextWave,
+    const MethodInfo *method)
+{
+    DealWaveFn original = (DealWaveFn)InterlockedCompareExchangePointer(
+        &g_originalDealWave, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (DealWaveFn)InterlockedCompareExchangePointer(
+            &g_originalDealWave, nullptr, nullptr);
+    }
+
+    Il2CppObject *iterator = original(self, wave, nextWave, method);
+    if (!iterator || !InterlockedCompareExchange(&g_skipWaveDelayEnabled, 0, 0))
+        return iterator;
+
+    Il2CppObject *waveCopy = DuplicateManagedObject(
+        wave, g_waveDataDuplicateMethod);
+    if (waveCopy)
+    {
+        ClearWaveSpawnDelays(waveCopy);
+        SetIteratorObjectField(iterator, "wave", waveCopy);
+    }
+
+    Il2CppObject *nextWaveCopy = DuplicateManagedObject(
+        nextWave, g_waveDataDuplicateMethod);
+    if (nextWaveCopy)
+    {
+        ClearWaveSpawnDelays(nextWaveCopy);
+        SetIteratorObjectField(iterator, "nextWave", nextWaveCopy);
+    }
+    return iterator;
+}
+
+static Il2CppObject *HookDealFragment(
+    Il2CppObject *self, Il2CppObject *fragment, const MethodInfo *method)
+{
+    DealFragmentFn original = (DealFragmentFn)InterlockedCompareExchangePointer(
+        &g_originalDealFragment, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (DealFragmentFn)InterlockedCompareExchangePointer(
+            &g_originalDealFragment, nullptr, nullptr);
+    }
+
+    Il2CppObject *iterator = original(self, fragment, method);
+    if (!iterator || !InterlockedCompareExchange(&g_skipWaveDelayEnabled, 0, 0))
+        return iterator;
+
+    Il2CppObject *fragmentCopy = DuplicateManagedObject(
+        fragment, g_fragmentDataDuplicateMethod);
+    if (fragmentCopy)
+    {
+        ClearFragmentSpawnDelays(fragmentCopy);
+        SetIteratorObjectField(iterator, "fragment", fragmentCopy);
+    }
+    return iterator;
+}
+
+static Il2CppObject *HookDealBranchPhase(
+    Il2CppObject *scheduler, Il2CppObject *phase,
+    Il2CppObject *handler, Il2CppObject *enemyMap,
+    Il2CppObject *actionExecutors, Il2CppObject *actionValidator,
+    Il2CppObject *branchId, bool blockGameFinish,
+    Il2CppObject *actionBlockTimer, const MethodInfo *method)
+{
+    DealBranchPhaseFn original =
+        (DealBranchPhaseFn)InterlockedCompareExchangePointer(
+            &g_originalDealBranchPhase, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (DealBranchPhaseFn)InterlockedCompareExchangePointer(
+            &g_originalDealBranchPhase, nullptr, nullptr);
+    }
+
+    Il2CppObject *iterator = original(
+        scheduler, phase, handler, enemyMap, actionExecutors,
+        actionValidator, branchId, blockGameFinish, actionBlockTimer, method);
+    if (!iterator || !InterlockedCompareExchange(&g_skipWaveDelayEnabled, 0, 0))
+        return iterator;
+
+    Il2CppObject *phaseCopy = DuplicateManagedObject(
+        phase, g_branchPhaseDataDuplicateMethod);
+    if (phaseCopy)
+    {
+        ClearBranchPhaseSpawnDelays(phaseCopy);
+        SetIteratorObjectField(iterator, "phase", phaseCopy);
+    }
+    return iterator;
 }
 
 static int HookSetBattleCost(
@@ -1118,6 +1371,141 @@ void Mod_OnReady()
         Log("[wave-delay] 初始化失败，无法找到波次结束等待接口");
     }
 
+    Il2CppClass *levelDataClass = ir::ClassFromNS(
+        img, "Torappu", "LevelData");
+    Il2CppClass *waveFragmentClass = FindNestedClass(
+        levelDataClass, "WaveData");
+    g_fragmentDataClass = FindNestedClass(waveFragmentClass, "FragmentData");
+    g_actionDataClass = FindNestedClass(g_fragmentDataClass, "ActionData");
+    g_waveDataClass = waveFragmentClass;
+    Il2CppClass *branchDataClass = FindNestedClass(
+        levelDataClass, "BranchData");
+    g_branchPhaseDataClass = FindNestedClass(branchDataClass, "PhaseData");
+
+    if (api.il2cpp_class_get_method_from_name)
+    {
+        g_actionDataDuplicateMethod = g_actionDataClass
+            ? api.il2cpp_class_get_method_from_name(
+                  g_actionDataClass, "Duplicate", 0)
+            : nullptr;
+        g_fragmentDataDuplicateMethod = g_fragmentDataClass
+            ? api.il2cpp_class_get_method_from_name(
+                  g_fragmentDataClass, "Duplicate", 0)
+            : nullptr;
+        g_waveDataDuplicateMethod = g_waveDataClass
+            ? api.il2cpp_class_get_method_from_name(
+                  g_waveDataClass, "Duplicate", 0)
+            : nullptr;
+        g_branchPhaseDataDuplicateMethod = g_branchPhaseDataClass
+            ? api.il2cpp_class_get_method_from_name(
+                  g_branchPhaseDataClass, "Duplicate", 0)
+            : nullptr;
+    }
+
+    g_actionTypeField = FindFieldInHierarchy(
+        g_actionDataClass, "actionType");
+    g_actionPreDelayField = FindFieldInHierarchy(
+        g_actionDataClass, "preDelay");
+    g_actionIntervalField = FindFieldInHierarchy(
+        g_actionDataClass, "interval");
+    g_fragmentPreDelayField = FindFieldInHierarchy(
+        g_fragmentDataClass, "preDelay");
+    g_fragmentActionsField = FindFieldInHierarchy(
+        g_fragmentDataClass, "actions");
+    g_wavePreDelayField = FindFieldInHierarchy(g_waveDataClass, "preDelay");
+    g_wavePostDelayField = FindFieldInHierarchy(g_waveDataClass, "postDelay");
+    g_waveFragmentsField = FindFieldInHierarchy(g_waveDataClass, "fragments");
+    g_branchPhasePreDelayField = FindFieldInHierarchy(
+        g_branchPhaseDataClass, "preDelay");
+    g_branchPhaseActionsField = FindFieldInHierarchy(
+        g_branchPhaseDataClass, "actions");
+
+    const bool spawnTimingDataReady =
+        g_actionDataDuplicateMethod && g_fragmentDataDuplicateMethod &&
+        g_waveDataDuplicateMethod && g_branchPhaseDataDuplicateMethod &&
+        g_actionTypeField && g_actionPreDelayField && g_actionIntervalField &&
+        g_fragmentPreDelayField && g_fragmentActionsField &&
+        g_wavePreDelayField && g_wavePostDelayField && g_waveFragmentsField &&
+        g_branchPhasePreDelayField && g_branchPhaseActionsField &&
+        api.il2cpp_runtime_invoke && api.il2cpp_object_get_class &&
+        api.il2cpp_field_get_value && api.il2cpp_field_set_value &&
+        api.il2cpp_field_set_value_object && api.il2cpp_array_length;
+
+    MethodInfo *dealWaveMethod = spawnTimingDataReady &&
+        api.il2cpp_class_get_method_from_name
+        ? api.il2cpp_class_get_method_from_name(
+              schedulerClass, "_DealWave", 2)
+        : nullptr;
+    MethodInfo *dealFragmentMethod = spawnTimingDataReady &&
+        api.il2cpp_class_get_method_from_name
+        ? api.il2cpp_class_get_method_from_name(
+              schedulerClass, "_DealFragment", 1)
+        : nullptr;
+    MethodInfo *dealBranchPhaseMethod = spawnTimingDataReady &&
+        api.il2cpp_class_get_method_from_name
+        ? api.il2cpp_class_get_method_from_name(
+              schedulerClass, "_DealBranchPhase", 9)
+        : nullptr;
+    void *dealWavePointer = dealWaveMethod
+        ? ((MethodInfoHeader *)dealWaveMethod)->methodPointer
+        : nullptr;
+    void *dealFragmentPointer = dealFragmentMethod
+        ? ((MethodInfoHeader *)dealFragmentMethod)->methodPointer
+        : nullptr;
+    void *dealBranchPhasePointer = dealBranchPhaseMethod
+        ? ((MethodInfoHeader *)dealBranchPhaseMethod)->methodPointer
+        : nullptr;
+
+    void *dealWaveOriginal = dealWavePointer
+        ? ih::Detour(dealWavePointer, (void *)HookDealWave)
+        : nullptr;
+    if (dealWaveOriginal)
+    {
+        InterlockedExchangePointer(&g_originalDealWave, dealWaveOriginal);
+        Log("[wave-delay] 已挂钩 Scheduler._DealWave");
+    }
+    else
+    {
+        Log("[wave-delay] 初始化失败，无法挂钩 Scheduler._DealWave");
+    }
+
+    void *dealFragmentOriginal = dealFragmentPointer
+        ? ih::Detour(dealFragmentPointer, (void *)HookDealFragment)
+        : nullptr;
+    if (dealFragmentOriginal)
+    {
+        InterlockedExchangePointer(
+            &g_originalDealFragment, dealFragmentOriginal);
+        Log("[wave-delay] 已挂钩 Scheduler._DealFragment");
+    }
+    else
+    {
+        Log("[wave-delay] 初始化失败，无法挂钩 Scheduler._DealFragment");
+    }
+
+    void *dealBranchPhaseOriginal = dealBranchPhasePointer
+        ? ih::Detour(dealBranchPhasePointer, (void *)HookDealBranchPhase)
+        : nullptr;
+    if (dealBranchPhaseOriginal)
+    {
+        InterlockedExchangePointer(
+            &g_originalDealBranchPhase, dealBranchPhaseOriginal);
+        Log("[wave-delay] 已挂钩 Scheduler._DealBranchPhase");
+    }
+    else
+    {
+        Log("[wave-delay] 初始化失败，无法挂钩 Scheduler._DealBranchPhase");
+    }
+
+    if (dealWaveOriginal && dealFragmentOriginal && dealBranchPhaseOriginal)
+    {
+        InterlockedExchange(&g_spawnTimingHooksInstalled, 1);
+    }
+    else if (!spawnTimingDataReady)
+    {
+        Log("[wave-delay] 出怪时间数据或复制接口不可用");
+    }
+
     g_characterClass = ir::ClassFromNS(img, "Torappu.Battle", "Character");
     g_enemyClass = ir::ClassFromNS(img, "Torappu.Battle", "Enemy");
     g_entityClass = ir::ClassFromNS(img, "Torappu.Battle", "Entity");
@@ -1431,14 +1819,17 @@ void Mod_DrawPanelTabs()
 {
     if (ImGui::BeginTabItem("波次间隔"))
     {
-        LONG installed = InterlockedCompareExchange(
+        LONG postDelayInstalled = InterlockedCompareExchange(
             &g_waveDelayHookInstalled, 0, 0);
+        LONG spawnTimingInstalled = InterlockedCompareExchange(
+            &g_spawnTimingHooksInstalled, 0, 0);
+        LONG installed = postDelayInstalled && spawnTimingInstalled;
         bool enabled = InterlockedCompareExchange(
             &g_skipWaveDelayEnabled, 0, 0) != 0;
 
-        ImGui::TextDisabled("跳过波次结束后的等待，不改变同一波内的出怪节奏");
+        ImGui::TextDisabled("跳过波次等待和预设出怪间隔，按游戏逻辑尽快处理全部出场事件");
         ImGui::BeginDisabled(installed == 0);
-        if (ImGui::Checkbox("消除波次间等待", &enabled))
+        if (ImGui::Checkbox("消除波次及出怪等待", &enabled))
             InterlockedExchange(&g_skipWaveDelayEnabled, enabled ? 1 : 0);
         ImGui::EndDisabled();
 
@@ -1446,7 +1837,7 @@ void Mod_DrawPanelTabs()
             ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
         else
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
-                               "波次等待接口未就绪，查看日志");
+                               "波次或出怪间隔接口未就绪，查看日志");
         ImGui::EndTabItem();
     }
 
