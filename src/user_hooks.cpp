@@ -106,6 +106,8 @@ namespace
         Il2CppObject *self, FixedPoint deltaTime, const MethodInfo *method);
     typedef Il2CppObject *(*WaitForPostDelayFn)(
         Il2CppObject *self, Il2CppObject *wave, const MethodInfo *method);
+    typedef int (*SetBattleCostFn)(
+        Il2CppObject *self, int value, int side, const MethodInfo *method);
     typedef FixedPoint (*CalculateDamageNoEventFn)(
         Il2CppObject *target, Il2CppObject *source, DamageAttackInfo atkInfo, const MethodInfo *method);
     typedef bool (*IsInHitRangeFn)(
@@ -155,6 +157,14 @@ namespace
     void *volatile g_originalWaitForPostDelay = nullptr;
     volatile LONG g_waveDelayHookInstalled = 0;
     volatile LONG g_skipWaveDelayEnabled = 0;
+    void *volatile g_originalSetBattleCost = nullptr;
+    volatile LONG g_maxDeployCostEnabled = 0;
+    volatile LONG g_maxDeployCostHookInstalled = 0;
+    Il2CppClass *g_battleCostManagerClass = nullptr;
+    Il2CppClass *g_battleControllerClass = nullptr;
+    FieldInfo *g_costManagerControllerField = nullptr;
+    MethodInfo *g_battleControllerPlayerSideGetter = nullptr;
+    MethodInfo *g_costManagerGetMaxCost = nullptr;
     void *volatile g_originalGetMaxHp = nullptr;
     void *volatile g_originalGetInitHp = nullptr;
     volatile LONG g_hpMultiplier = 1;
@@ -293,6 +303,56 @@ static Il2CppObject *HookWaitForPostDelay(
     if (InterlockedCompareExchange(&g_skipWaveDelayEnabled, 0, 0))
         return nullptr;
     return original(self, wave, method);
+}
+
+static int HookSetBattleCost(
+    Il2CppObject *self, int value, int side, const MethodInfo *method)
+{
+    SetBattleCostFn original = (SetBattleCostFn)
+        InterlockedCompareExchangePointer(
+            &g_originalSetBattleCost, nullptr, nullptr);
+    while (!original)
+    {
+        SwitchToThread();
+        original = (SetBattleCostFn)InterlockedCompareExchangePointer(
+            &g_originalSetBattleCost, nullptr, nullptr);
+    }
+
+    if (!InterlockedCompareExchange(&g_maxDeployCostEnabled, 0, 0) ||
+        !self || !g_costManagerControllerField ||
+        !g_battleControllerPlayerSideGetter || !g_costManagerGetMaxCost)
+        return original(self, value, side, method);
+
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_field_get_value || !api.il2cpp_runtime_invoke ||
+        !api.il2cpp_object_unbox)
+        return original(self, value, side, method);
+
+    Il2CppObject *controller = nullptr;
+    api.il2cpp_field_get_value(
+        self, g_costManagerControllerField, &controller);
+    if (!controller)
+        return original(self, value, side, method);
+
+    Il2CppException *exception = nullptr;
+    Il2CppObject *playerSideResult = api.il2cpp_runtime_invoke(
+        g_battleControllerPlayerSideGetter, controller, nullptr, &exception);
+    void *playerSideData = playerSideResult
+        ? api.il2cpp_object_unbox(playerSideResult) : nullptr;
+    if (exception || !playerSideData || *(int *)playerSideData != side)
+        return original(self, value, side, method);
+
+    void *maxCostArgs[] = { &side };
+    exception = nullptr;
+    Il2CppObject *maxCostResult = api.il2cpp_runtime_invoke(
+        g_costManagerGetMaxCost, self, maxCostArgs, &exception);
+    void *maxCostData = maxCostResult
+        ? api.il2cpp_object_unbox(maxCostResult) : nullptr;
+    if (exception || !maxCostData)
+        return original(self, value, side, method);
+
+    value = *(int *)maxCostData;
+    return original(self, value, side, method);
 }
 
 namespace
@@ -1062,6 +1122,44 @@ void Mod_OnReady()
     g_enemyClass = ir::ClassFromNS(img, "Torappu.Battle", "Enemy");
     g_entityClass = ir::ClassFromNS(img, "Torappu.Battle", "Entity");
     g_modifierClass = ir::ClassFromNS(img, "Torappu.Battle", "Modifier");
+    g_battleCostManagerClass = ir::ClassFromNS(
+        img, "Torappu.Battle", "BattleCostManager");
+    g_battleControllerClass = ir::ClassFromNS(
+        img, "Torappu.Battle", "BattleController");
+    if (g_battleCostManagerClass && g_battleControllerClass &&
+        api.il2cpp_class_get_method_from_name)
+    {
+        g_costManagerControllerField = FindFieldInHierarchy(
+            g_battleCostManagerClass, "m_controller");
+        g_battleControllerPlayerSideGetter =
+            api.il2cpp_class_get_method_from_name(
+                g_battleControllerClass, "get_playerSide", 0);
+        g_costManagerGetMaxCost = api.il2cpp_class_get_method_from_name(
+            g_battleCostManagerClass, "GetMaxCost", 1);
+    }
+
+    const bool maxDeployCostReady =
+        g_costManagerControllerField &&
+        g_battleControllerPlayerSideGetter && g_costManagerGetMaxCost &&
+        api.il2cpp_field_get_value && api.il2cpp_runtime_invoke &&
+        api.il2cpp_object_unbox;
+    void *setBattleCostOriginal = maxDeployCostReady
+        ? ih::HookMethod(
+              "Torappu.Battle.BattleCostManager", "SetCost", 2,
+              (void *)HookSetBattleCost)
+        : nullptr;
+    if (setBattleCostOriginal)
+    {
+        InterlockedExchangePointer(
+            &g_originalSetBattleCost, setBattleCostOriginal);
+        InterlockedExchange(&g_maxDeployCostHookInstalled, 1);
+        Log("[deploy-cost] 已挂钩 BattleCostManager.SetCost，仅锁定当前玩家费用上限");
+    }
+    else
+    {
+        Log("[deploy-cost] 初始化失败，费用管理器或玩家阵营接口不可用");
+    }
+
     g_basicAttackClass = ir::ClassFromNS(
         img, "Torappu.Battle.Abilities", "AbstractBasicAttack");
     g_rangeSelectorClass = ir::ClassFromNS(
@@ -1370,6 +1468,27 @@ void Mod_DrawPanelTabs()
         else
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
                                "部署冷却接口未就绪，查看日志");
+        ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("部署费用"))
+    {
+        LONG installed = InterlockedCompareExchange(
+            &g_maxDeployCostHookInstalled, 0, 0);
+        bool enabled = InterlockedCompareExchange(
+            &g_maxDeployCostEnabled, 0, 0) != 0;
+
+        ImGui::TextDisabled("启用后，玩家部署费用会立即恢复到本关费用上限");
+        ImGui::BeginDisabled(installed == 0);
+        if (ImGui::Checkbox("部署费用保持最大", &enabled))
+            InterlockedExchange(&g_maxDeployCostEnabled, enabled ? 1 : 0);
+        ImGui::EndDisabled();
+
+        if (installed)
+            ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
+        else
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
+                               "部署费用接口未就绪，查看日志");
         ImGui::EndTabItem();
     }
 
