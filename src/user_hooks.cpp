@@ -1922,19 +1922,29 @@ void Mod_OnReady()
         void *getMaxHpOriginal = ih::HookMethod(
             "Torappu.Battle.Entity", "get_maxHp", 0, (void *)HookGetMaxHp);
         void *getInitHpOriginal = ih::HookMethod(
-            "Torappu.Battle.Unit", "get_initHp", 0, (void *)HookGetInitHp);
+            "Torappu.Battle.Entity", "get_initHp", 0, (void *)HookGetInitHp);
         if (getMaxHpOriginal)
-            InterlockedExchangePointer(&g_originalGetMaxHp, getMaxHpOriginal);
-        if (getInitHpOriginal)
-            InterlockedExchangePointer(&g_originalGetInitHp, getInitHpOriginal);
-        if (getMaxHpOriginal && getInitHpOriginal)
         {
-            InterlockedExchange(&g_hpHooksInstalled, 1);
-            Log("[hp] 已挂钩 Entity.get_maxHp 与 Unit.get_initHp，仅影响 Character 子类");
+            InterlockedExchangePointer(&g_originalGetMaxHp, getMaxHpOriginal);
+            Log("[hp] Entity.get_maxHp 钩子已安装");
         }
         else
         {
-            Log("[hp] HP 倍率钩子未完整安装");
+            Log("[hp] Entity.get_maxHp 钩子安装失败");
+        }
+        if (getInitHpOriginal)
+        {
+            InterlockedExchangePointer(&g_originalGetInitHp, getInitHpOriginal);
+            Log("[hp] Entity.get_initHp 钩子已安装");
+        }
+        else
+        {
+            Log("[hp] Entity.get_initHp 钩子安装失败");
+        }
+        if (getMaxHpOriginal && getInitHpOriginal)
+        {
+            InterlockedExchange(&g_hpHooksInstalled, 1);
+            Log("[hp] 生命倍率钩子就绪，仅影响 Character 子类");
         }
 
         void *damageOriginal = ih::HookMethod(
