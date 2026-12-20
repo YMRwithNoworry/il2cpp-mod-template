@@ -50,6 +50,7 @@
 #include "il2cpp/il2cpp_runtime.h"
 #include "hook/il2cpp_hook.h"
 #include "core/gcobj.h"
+#include "core/config.h"
 #include "core/taskbus.h"
 #include "mod_config.h"
 #include "probe.h"
@@ -261,6 +262,30 @@ namespace
     volatile LONG g_fullMapDamageLastEnumerated = 0;
     volatile LONG g_fullMapDamageLastModifiersApplied = 0;
     volatile LONG g_fullMapDamageLastKilled = 0;
+
+    int g_cfgAttackSpeedPercent = 100;
+    int g_cfgDamageMultiplier = 1;
+    int g_cfgHpMultiplier = 1;
+    int g_cfgGlobalAttack = 0;
+    int g_cfgFullMapDamage = 0;
+    int g_cfgSkillFull = 0;
+    int g_cfgInstantDeploy = 0;
+    int g_cfgSkipWaveDelay = 0;
+    int g_cfgMaxDeployCost = 0;
+    int g_cfgObjectiveLife = 0;
+
+    ArkCfgItem g_featureConfigItems[] = {
+        { "combat.attack_speed_percent", nullptr, CFG_INT, &g_cfgAttackSpeedPercent, 25, 2000, 25, nullptr, 0, nullptr },
+        { "combat.damage_multiplier", nullptr, CFG_INT, &g_cfgDamageMultiplier, 1, 100000, 1, nullptr, 0, nullptr },
+        { "combat.hp_multiplier", nullptr, CFG_INT, &g_cfgHpMultiplier, 1, 100, 1, nullptr, 0, nullptr },
+        { "combat.global_attack", nullptr, CFG_BOOL, &g_cfgGlobalAttack, 0, 1, 1, nullptr, 0, nullptr },
+        { "combat.full_map_damage", nullptr, CFG_BOOL, &g_cfgFullMapDamage, 0, 1, 1, nullptr, 0, nullptr },
+        { "combat.skill_full", nullptr, CFG_BOOL, &g_cfgSkillFull, 0, 1, 1, nullptr, 0, nullptr },
+        { "combat.instant_deploy", nullptr, CFG_BOOL, &g_cfgInstantDeploy, 0, 1, 1, nullptr, 0, nullptr },
+        { "combat.skip_wave_delay", nullptr, CFG_BOOL, &g_cfgSkipWaveDelay, 0, 1, 1, nullptr, 0, nullptr },
+        { "combat.max_deploy_cost", nullptr, CFG_BOOL, &g_cfgMaxDeployCost, 0, 1, 1, nullptr, 0, nullptr },
+        { "combat.objective_life", nullptr, CFG_BOOL, &g_cfgObjectiveLife, 0, 1, 1, nullptr, 0, nullptr },
+    };
 }
 
 static Il2CppClass *FindNestedClass(Il2CppClass *parent, const char *name)
@@ -1522,6 +1547,60 @@ static void ConsumeRequest()
 
 // ================================================================ 扩展点实现
 
+static int ClampFeatureConfig(int value, int minimum, int maximum)
+{
+    if (value < minimum) return minimum;
+    if (value > maximum) return maximum;
+    return value;
+}
+
+void Mod_RegisterFeatureConfig()
+{
+    ArkCfgRegister(g_featureConfigItems,
+                   (int)(sizeof(g_featureConfigItems) / sizeof(g_featureConfigItems[0])));
+}
+
+void Mod_ApplyFeatureConfig()
+{
+    InterlockedExchange(&g_attackSpeedPercent,
+                        ClampFeatureConfig(g_cfgAttackSpeedPercent, 25, 2000));
+    InterlockedExchange(&g_damageMultiplier,
+                        ClampFeatureConfig(g_cfgDamageMultiplier, 1, 100000));
+    InterlockedExchange(&g_hpMultiplier,
+                        ClampFeatureConfig(g_cfgHpMultiplier, 1, 100));
+    InterlockedExchange(&g_globalAttackEnabled, g_cfgGlobalAttack != 0);
+    InterlockedExchange(&g_fullMapDamageEnabled, g_cfgFullMapDamage != 0);
+    InterlockedExchange(&g_skillFullEnabled, g_cfgSkillFull != 0);
+    InterlockedExchange(&g_instantDeployEnabled, g_cfgInstantDeploy != 0);
+    InterlockedExchange(&g_skipWaveDelayEnabled, g_cfgSkipWaveDelay != 0);
+    InterlockedExchange(&g_maxDeployCostEnabled, g_cfgMaxDeployCost != 0);
+    InterlockedExchange(&g_objectiveLifeEnabled, g_cfgObjectiveLife != 0);
+}
+
+void Mod_SyncFeatureConfig()
+{
+    g_cfgAttackSpeedPercent = (int)InterlockedCompareExchange(
+        &g_attackSpeedPercent, 0, 0);
+    g_cfgDamageMultiplier = (int)InterlockedCompareExchange(
+        &g_damageMultiplier, 0, 0);
+    g_cfgHpMultiplier = (int)InterlockedCompareExchange(
+        &g_hpMultiplier, 0, 0);
+    g_cfgGlobalAttack = (int)InterlockedCompareExchange(
+        &g_globalAttackEnabled, 0, 0);
+    g_cfgFullMapDamage = (int)InterlockedCompareExchange(
+        &g_fullMapDamageEnabled, 0, 0);
+    g_cfgSkillFull = (int)InterlockedCompareExchange(
+        &g_skillFullEnabled, 0, 0);
+    g_cfgInstantDeploy = (int)InterlockedCompareExchange(
+        &g_instantDeployEnabled, 0, 0);
+    g_cfgSkipWaveDelay = (int)InterlockedCompareExchange(
+        &g_skipWaveDelayEnabled, 0, 0);
+    g_cfgMaxDeployCost = (int)InterlockedCompareExchange(
+        &g_maxDeployCostEnabled, 0, 0);
+    g_cfgObjectiveLife = (int)InterlockedCompareExchange(
+        &g_objectiveLifeEnabled, 0, 0);
+}
+
 // 只调一次：il2cpp 引导完成、域已挂接（Worker 线程）
 void Mod_OnReady()
 {
@@ -2149,7 +2228,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("跳过波次等待和预设出怪间隔，按游戏逻辑尽快处理全部出场事件");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::Checkbox("消除波次及出怪等待", &enabled))
+        {
             InterlockedExchange(&g_skipWaveDelayEnabled, enabled ? 1 : 0);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)
@@ -2170,7 +2252,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("启用后将干员卡的再部署计时器立即清零");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::Checkbox("干员部署冷却归零", &enabled))
+        {
             InterlockedExchange(&g_instantDeployEnabled, enabled ? 1 : 0);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)
@@ -2191,7 +2276,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("启用后，玩家部署费用会立即恢复到本关费用上限");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::Checkbox("部署费用保持最大", &enabled))
+        {
             InterlockedExchange(&g_maxDeployCostEnabled, enabled ? 1 : 0);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)
@@ -2212,7 +2300,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("开启后将当前玩家阵营的关卡目标生命值保持为 999");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::Checkbox("目标生命值设为 999", &enabled))
+        {
             InterlockedExchange(&g_objectiveLifeEnabled, enabled ? 1 : 0);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)
@@ -2231,7 +2322,10 @@ void Mod_DrawPanelTabs()
         LONG ready = InterlockedCompareExchange(&g_fullMapDamageReady, 0, 0);
         ImGui::BeginDisabled(ready == 0);
         if (ImGui::Checkbox("启用全图伤害", &enabled))
+        {
             InterlockedExchange(&g_fullMapDamageEnabled, enabled ? 1 : 0);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
         ImGui::Text("当前状态：%s", enabled ? "已启用" : "已关闭");
         LONG enumerated = InterlockedCompareExchange(
@@ -2256,6 +2350,7 @@ void Mod_DrawPanelTabs()
         {
             LONG newPercent = (LONG)(multiplier * 100.0f + 0.5f);
             InterlockedExchange(&g_attackSpeedPercent, newPercent);
+            ArkCfgMarkDirty();
         }
         ImGui::EndDisabled();
 
@@ -2276,7 +2371,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("开启后所有干员的技能会保持满技力，随时可以释放");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::Checkbox("干员技能保持满技力", &enabled))
+        {
             InterlockedExchange(&g_skillFullEnabled, enabled ? 1 : 0);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)
@@ -2295,7 +2393,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("仅增强干员造成的伤害，不影响敌方单位");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::SliderInt("倍率", &multiplier, 1, 100000, "x%d"))
+        {
             InterlockedExchange(&g_damageMultiplier, (LONG)multiplier);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)
@@ -2313,7 +2414,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("仅影响干员生命值，不影响敌方单位");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::SliderInt("倍率", &multiplier, 1, 100, "x%d"))
+        {
             InterlockedExchange(&g_hpMultiplier, (LONG)multiplier);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)
@@ -2341,7 +2445,10 @@ void Mod_DrawPanelTabs()
         ImGui::TextDisabled("开启后干员攻击范围与选敌范围覆盖全图");
         ImGui::BeginDisabled(installed == 0);
         if (ImGui::Checkbox("启用全图攻击", &enabled))
+        {
             InterlockedExchange(&g_globalAttackEnabled, enabled ? 1 : 0);
+            ArkCfgMarkDirty();
+        }
         ImGui::EndDisabled();
 
         if (installed)

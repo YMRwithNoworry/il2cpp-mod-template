@@ -60,6 +60,8 @@ void ArkCfgLoad()
     {
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
+        char *semicolon = strchr(line, ';');
+        if (semicolon) *semicolon = 0;
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = 0;

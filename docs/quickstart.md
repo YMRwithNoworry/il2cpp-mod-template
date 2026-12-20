@@ -55,6 +55,15 @@ objdump -p il2cpp_mod.dll | grep -c emutls       # 必须是 0
 
 按 [injector-abi.md](injector-abi.md) 用你的注入器注入。然后游戏里按 **INSERT** 打开面板，切到「状态」tab：
 
+也可以从仓库根目录启动 GPUI 桌面管理器：
+
+```powershell
+cd manager
+cargo run --release
+```
+
+在管理器中选择 `Arknights.exe`、`il2cpp_mod.dll` 和 `map_dll_x64.exe`，调整功能倍率与开关后可保存配置，或直接安装并启动游戏。管理器把 DLL 和 `tools.ini` 放在游戏目录的 `il2cpp-mod` 子目录，并使用映射器的 `--launch` 模式。
+
 | 字段 | 期望 | 不对怎么办 |
 | --- | --- | --- |
 | `已解析导出` | > 100 | IL2CPP 模块名错了，或模块还没加载（游戏还在启动画面） |

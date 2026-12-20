@@ -1,0 +1,10 @@
+combat.attack_speed_percent = 100
+combat.damage_multiplier = 1
+combat.hp_multiplier = 1
+combat.global_attack = 0
+combat.full_map_damage = 0
+combat.skill_full = 0
+combat.instant_deploy = 0
+combat.skip_wave_delay = 0
+combat.max_deploy_cost = 0
+combat.objective_life = 0

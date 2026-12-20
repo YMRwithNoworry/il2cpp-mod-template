@@ -61,6 +61,9 @@ void Mod_OnFrame();                 // 渲染线程每帧（面板关着也跑�
 void Mod_OnGameThread();            // 游戏逻辑线程（class_from_name 钩子里），il2cpp 已 attach
 void Mod_DrawPanelTabs();           // 在面板 TabBar 里追加你自己的 tab
 void Mod_OnShutdown();              // 卸载时清理（在 IL2CPP detour 还原之前）
+void Mod_RegisterFeatureConfig();   // 注册可由桌面管理器编辑的功能配置
+void Mod_ApplyFeatureConfig();      // 应用工具层配置到运行时开关
+void Mod_SyncFeatureConfig();       // 将游戏内面板改动同步到落盘配置
 
 // ---- 热重载接口（src/hot_reload.cpp）----
 extern "C" {
@@ -112,7 +115,7 @@ static ToolShutdownFn g_toolShutdown = nullptr;
 // GetModuleFileNameW(g_mod, ...) 会直接失败返回 0 —— 那样 BuildLogPath 返回 false、
 // Log() 第一行就 return，**一行日志都不会有**（踩过一次：注入成功、DllMain=TRUE，
 // 但三个可能位置都找不到日志文件）。所以逐级降级：
-//   模块路径 -> 环境变量 MOD_DIR_ENV -> 进程 CWD -> %TEMP%
+//   模块路径 -> MOD_DIR_ENV -> 手动映射器目录 -> 进程 CWD -> %TEMP%
 static const wchar_t *PickLogDir(wchar_t *out, int cap)
 {
     if (g_mod && GetModuleFileNameW(g_mod, out, cap))
@@ -125,6 +128,8 @@ static const wchar_t *PickLogDir(wchar_t *out, int cap)
         }
     }
     if (GetEnvironmentVariableW(MOD_DIR_ENV, out, cap) > 0)
+        return out;
+    if (GetEnvironmentVariableW(MOD_MAPPER_DIR_ENV, out, cap) > 0)
         return out;
     if (GetCurrentDirectoryW(cap, out) > 0)
         return out;
@@ -657,8 +662,10 @@ static DWORD WINAPI Worker(LPVOID)
         Log("[tool] 类索引：%d 个类", cls);
     }
 
-    // ---- 工具层配置（ark_agent.ini -> 变量；渲染线程只置脏，落盘在主循环）----
+    // ---- 工具层配置（tools.ini -> 变量；渲染线程只置脏，落盘在主循环）----
+    Mod_RegisterFeatureConfig();
     ArkCfgLoad();
+    Mod_ApplyFeatureConfig();
 
     // ---- 主线程泵（必须早于用户 onReady：任何模块都可能往主线程队列投任务）----
     InstallMainThreadPump();
@@ -713,7 +720,10 @@ static DWORD WINAPI Worker(LPVOID)
 
         // 配置落盘：渲染线程只置脏，文件 IO 在这里做。
         if (ArkCfgTakeDirty())
+        {
+            Mod_SyncFeatureConfig();
             ArkCfgSave();
+        }
 
         if (++tick % 10 == 0)
             Log("heartbeat: %us class_from_name=%ld string_new=%ld target=%ld tasks=%ld",
@@ -753,6 +763,8 @@ static bool LoadToolDll()
     if (PickLogDir(logDir, MAX_PATH) && logDir[0])
         wcscpy_s(cands[nCand++], MAX_PATH, logDir);
     if (GetEnvironmentVariableW(MOD_DIR_ENV, cands[nCand], MAX_PATH) > 0)
+        ++nCand;
+    if (GetEnvironmentVariableW(MOD_MAPPER_DIR_ENV, cands[nCand], MAX_PATH) > 0)
         ++nCand;
     DWORD cwdLen = GetCurrentDirectoryW(MAX_PATH, cands[nCand]);
     if (cwdLen > 0 && cwdLen < MAX_PATH)
@@ -866,6 +878,7 @@ void UnloadToolDll()
 void ShutdownWorkerThread()
 {
     // 配置先落盘：Worker 一停就没机会写了（幂等，重复调只多写一次）。
+    Mod_SyncFeatureConfig();
     ArkCfgSave();
 
     if (!g_workerThread) return;

@@ -1,5 +1,6 @@
 # 构建产物
 build/
+manager/target/
 *.o
 *.obj
 *.a
@@ -13,6 +14,7 @@ il2cpp_tool.dll
 
 # 本地配置（模板放的是 mod.ini.example）
 config/mod.ini
+tools.ini
 
 # 编辑器 / 系统
 .vs/
