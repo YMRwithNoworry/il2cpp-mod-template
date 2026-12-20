@@ -62,7 +62,7 @@ cd manager
 cargo run --release
 ```
 
-在管理器中选择 `Arknights.exe`、`il2cpp_mod.dll` 和 `map_dll_x64.exe`，调整功能倍率与开关后可保存配置，或直接安装并启动游戏。管理器把 DLL 和 `tools.ini` 放在游戏目录的 `il2cpp-mod` 子目录，并使用映射器的 `--launch` 模式。
+启动管理器后，它会自动查找正在运行的 `Arknights.exe`，并部署内置 DLL 与映射器后按 PID 使用 APC 注入。调整功能倍率与开关后可保存配置；“安装并启动游戏”会在游戏已运行时更新注入，在游戏未运行时从上次识别到的路径启动游戏。管理器把 DLL 和 `tools.ini` 放在游戏目录的 `il2cpp-mod` 子目录。
 
 | 字段 | 期望 | 不对怎么办 |
 | --- | --- | --- |

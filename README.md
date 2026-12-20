@@ -103,7 +103,7 @@ objdump -p il2cpp_mod.dll | grep -c emutls       # 必须是 0
 
 本模板产出的是「手动映射载荷」，需要一个支持手动映射的注入器。注入器与本 DLL 的接口约定见 [docs/injector-abi.md](docs/injector-abi.md)。
 
-Windows 桌面管理器位于 [`manager/`](manager/README.md)，可以配置功能倍率与开关、安装 DLL，并调用兼容的 `map_dll_x64.exe` 启动游戏和注入。它会将功能配置写入 DLL 同目录的 `tools.ini`，示例见 [`config/tools.ini.example`](config/tools.ini.example)。
+Windows 桌面管理器位于 [`manager/`](manager/README.md)，可以配置功能倍率与开关。管理器启动时会自动查找正在运行的 `Arknights.exe`，部署内置 DLL 和映射器后尝试注入，并将功能配置写入 DLL 同目录的 `tools.ini`。使用步骤见 [`manager/README.md`](manager/README.md)。
 
 ### 4. 确认它活了
 
